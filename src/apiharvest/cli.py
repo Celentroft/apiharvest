@@ -522,7 +522,11 @@ def _force_utf8() -> None:
 
 def _emit(text: str, output: Path | None) -> None:
     if output is not None:
-        output.write_text(text, encoding="utf-8")
+        try:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            _fail(f"cannot write {output}: {exc.strerror or exc}")
         return
     sys.stdout.write(text)
     sys.stdout.flush()

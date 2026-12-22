@@ -209,3 +209,15 @@ def test_sanitized_chrome_export_is_reported(
     result = invoke("inspect", str(write_har(tmp_path / "c.har", *calls)))
     assert result.exit_code == 0, result.output
     assert ("cannot be detected" in " ".join((result.output + result.stderr).split())) is warned
+
+
+def test_output_folders_are_created_and_write_errors_are_readable(
+    capture: Path, tmp_path: Path
+) -> None:
+    nested = tmp_path / "out" / "client.py"
+    assert invoke("-q", "sdk", str(capture), "-o", str(nested)).exit_code == 0
+    assert nested.is_file()
+
+    result = invoke("-q", "spec", str(capture), "-o", str(nested / "impossible.yaml"))
+    assert result.exit_code == 1
+    assert "cannot write" in result.output

@@ -298,6 +298,42 @@ def _pad(renderable: RenderableType, pad: tuple[int, int, int, int]) -> Padding:
     return Padding(renderable, pad, expand=False)
 
 
+def check_line(
+    operation: str, outcome: str, status: int | None, seconds: float, detail: str
+) -> Text:
+    """One endpoint of ``verify``: mark, route, status, time, then what is wrong."""
+    mark, style = {
+        "ok": (g().ok, GOOD),
+        "changed": ("~", LITERAL),
+        "failed": (g().fail, BAD),
+        "skipped": ("-", MUTED),
+    }[outcome]
+    text = Text.assemble((f"  {mark} ", f"bold {style}"))
+    text.append_text(route_text(operation))
+    if status is not None:
+        text.append(f"  {status}", style=status_style(status))
+        text.append(f"  {seconds:.2f}s", style=FAINT)
+    if detail:
+        text.append(f"\n      {detail}", style=MUTED if outcome == "skipped" else style)
+    return text
+
+
+def check_summary(counts: Mapping[str, int]) -> Text:
+    text = Text("\n  ")
+    labels = (
+        ("ok", "ok", GOOD),
+        ("changed", "changed", LITERAL),
+        ("failed", "failed", BAD),
+        ("skipped", "not tried", MUTED),
+    )
+    for index, (key, label, style) in enumerate(labels):
+        if index:
+            text.append(f" {g().sep} ", style=FAINT)
+        count = counts.get(key, 0)
+        text.append(f"{count} {label}", style=f"bold {style}" if count else FAINT)
+    return text
+
+
 def note(message: str) -> Text:
     return Text.assemble(("  note ", f"bold {INFO}"), (message, MUTED))
 
@@ -538,6 +574,7 @@ def next_steps(captures: list[str], first: str, tip: str | None) -> Group:
         (f"apiharvest explore {name}", "browse everything, full screen"),
         (f'apiharvest show {name} "{first}"', "one endpoint in detail"),
         (f"apiharvest sdk {name} -o client.py", "Python client that runs"),
+        (f"apiharvest verify {name}", "call it on the live site"),
         (f"apiharvest spec {name} -o openapi.yaml", "OpenAPI 3.1 spec"),
         (f"apiharvest report {name} -f md -o API.md", "readable report"),
     ]

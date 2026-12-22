@@ -74,8 +74,22 @@ RUNTIME = '''
             raise LookupError(f"call {source}(...) first, or pass {wanted}=...")
         return self._received[name]
 
+    def _ours(self, url: httpx.URL) -> bool:
+        return url.host == self.http.base_url.host or url.host in AUTH_HOSTS
+
+    def _guard(self, request: httpx.Request) -> None:
+        """Credentials go to the site and the hosts the capture sent them to, nowhere else."""
+        if self._ours(request.url):
+            return
+        for name in ("authorization", "cookie", *self.api_keys):
+            request.headers.pop(name, None)
+        for name in self.api_keys:
+            request.url = request.url.copy_remove_param(name)
+
     def _take_over_cookies(self, response: httpx.Response) -> None:
         """A cookie the site sets replaces the one of the same name passed as ``cookies=``."""
+        if not self._ours(response.url):
+            return
         for name in response.cookies.keys():
             try:
                 self.http.cookies.jar.clear("", "/", name)

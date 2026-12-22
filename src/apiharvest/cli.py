@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import re
 import sys
@@ -11,6 +12,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, NoReturn, cast
+from urllib.parse import urlsplit
 
 import typer
 from rich.console import Console, RenderableType
@@ -377,6 +379,137 @@ def report(
         err.print(ui.success(f"{name} report {ui.g().arrow} {output}"))
 
 
+@app.command()
+def record(
+    url: Annotated[str, typer.Argument(metavar="URL", help="Site to browse.")],
+    output: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Default: captures/<host>.har.")
+    ] = None,
+    browser: Annotated[
+        str | None,
+        typer.Option(help="Chrome, Edge, Chromium or Brave. Env: [cyan]APIHARVEST_BROWSER[/]."),
+    ] = None,
+) -> None:
+    """Browse a site in a separate browser window and save the capture. No DevTools needed.
+
+    The window has an empty profile: sign in there, use the site, then close it (or Ctrl+C).
+    The capture holds your session: typed passwords are blanked, cookies and tokens are not.
+    """
+    # The browser and its protocol are only needed here.
+    from apiharvest.live.record import RecordError, write_har  # noqa: PLC0415
+    from apiharvest.live.record import record as record_session  # noqa: PLC0415
+
+    address = url if "://" in url else f"https://{url}"
+    host = urlsplit(address).hostname
+    if urlsplit(address).scheme not in ("http", "https") or not host:
+        _fail(f"{url!r} is not a web address", code=2)
+    path = output or _free_path(Path("captures"), host)
+    sep = ui.g().sep
+    err.print(
+        ui.note(
+            "a separate browser window opens, with an empty profile. Sign in and use the site, "
+            "then close the window."
+        )
+    )
+    try:
+        with err.status(
+            "starting the browser", spinner=ui.g().spinner, spinner_style=ui.ACCENT
+        ) as status:
+            entries = record_session(
+                address,
+                browser=browser,
+                progress=lambda n: status.update(
+                    f"recording {sep} {n:,} requests {sep} close the window to finish"
+                ),
+            )
+    except RecordError as exc:
+        _fail(str(exc))
+    if not entries:
+        _fail("nothing was recorded")
+    try:
+        write_har(entries, path)
+        if output is None and not (path.parent / ".gitignore").exists():
+            (path.parent / ".gitignore").write_text("*\n", encoding="utf-8")  # never committed
+    except OSError as exc:
+        _fail(f"cannot write {path}: {exc.strerror or exc}")
+    err.print(ui.success(f"{len(entries):,} requests {ui.g().arrow} {path}"))
+    err.print(ui.note("this file holds your session: do not share or commit it"))
+    name = f'"{path}"' if " " in str(path) else str(path)
+    for command in ("inspect", "sdk", "verify"):
+        err.print(ui.hint(f"apiharvest {command} {name}"))
+
+
+@app.command()
+def verify(
+    capture: CaptureArg,
+    host: HostOpt = None,
+    all_hosts: AllHostsOpt = False,
+    template: TemplateOpt = None,
+    param_threshold: ThresholdOpt = DEFAULT_THRESHOLD,
+    session: Annotated[
+        bool, typer.Option(help="Sign the calls with the cookies and tokens of the capture.")
+    ] = True,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Send without asking.")] = False,
+    delay: Annotated[float, typer.Option(min=0, help="Seconds between calls.")] = 0.5,
+    limit: Annotated[int, typer.Option(min=1, help="Most endpoints to try.")] = 50,
+    strict: Annotated[
+        bool, typer.Option("--strict", help="Also exit 1 when an answer changed shape.")
+    ] = False,
+    output: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Also save the results as JSON.")
+    ] = None,
+) -> None:
+    """Call the client's [cyan]GET[/] endpoints on the live site: does it still work?
+
+    Says which calls answer, which fail and which answers changed shape since the capture.
+    Writes are never sent. Exits 1 when a call fails, so it can run on a schedule.
+    """
+    from apiharvest.live import verify as live  # noqa: PLC0415 - httpx is only needed here
+
+    with _pipeline() as pipe:
+        analysis = _analyze(pipe, capture, host, all_hosts, template, param_threshold)
+        report = pipe.run(
+            "schemas",
+            "inferring schemas",
+            analysis.report,
+            _describe,
+        )
+    _, reads, left = live.plan(report)
+    if not reads:
+        _fail("no GET endpoint can be called from this capture without arguments")
+    proof = live.session_from(analysis.capture.exchanges, report) if session else live.Session()
+    summary = cast(dict[str, object], report["summary"])
+    target = ", ".join(cast(list[str], summary["hosts"]))
+    signed = "without credentials" if proof.empty else "signed with the capture's session"
+    if not (yes and state.quiet):
+        err.print(
+            ui.note(
+                f"{min(len(reads), limit)} GET requests (plus those that fetch ids) to {target}, "
+                f"{signed}. Writes are never sent."
+            )
+        )
+    if not yes:
+        if not _interactive():
+            _fail("add --yes to send them")
+        typer.confirm("  Send them?", abort=True, err=True)
+
+    def show(check: live.Check) -> None:
+        out.print(
+            ui.check_line(check.operation, check.outcome, check.status, check.seconds, check.detail)
+        )
+
+    checks = live.verify(report, proof, delay=delay, limit=limit, progress=show)
+    for check in checks[: len(left)]:
+        show(check)
+    counts = Counter(c.outcome for c in checks)
+    out.print(ui.check_summary(counts))
+    if output is not None:
+        document = {"target": target, "checks": [c.as_dict() for c in checks]}
+        _emit(json.dumps(document, indent=2) + "\n", output)
+    if counts[live.FAILED] or (strict and counts[live.CHANGED]):
+        raise typer.Exit(1)
+
+
 # -- helpers -------------------------------------------------------------------------------
 
 
@@ -402,6 +535,15 @@ def prefix_tip(paths: list[str], minimum: int = 3) -> str | None:
                 f"template them: -t '/{{owner}}/{{repo}}/**'"
             )
     return None
+
+
+def _free_path(folder: Path, host: str) -> Path:
+    """``captures/shop.example.com.har``, then ``-2``, ``-3``: a capture is never overwritten."""
+    name = re.sub(r"[^\w.-]+", "_", host)
+    path, number = folder / f"{name}.har", 2
+    while path.exists():
+        path, number = folder / f"{name}-{number}.har", number + 1
+    return path
 
 
 def _pipeline() -> ui.Pipeline:

@@ -1,6 +1,6 @@
 # jsonplaceholder.typicode.com API
 
-Inferred by **apiharvest 0.2.1** from **15** API calls (18 requests in `jsonplaceholder.har`). Only observed behaviour is described.
+Inferred by **apiharvest 0.3.0** from **15** API calls (18 requests in `jsonplaceholder.har`). Only observed behaviour is described.
 
 | Endpoints | Paths | Hosts | Auth |
 |---:|---:|---|---|

@@ -1,7 +1,7 @@
 [project]
 name = "apiharvest"
 dynamic = ["version"]
-description = "Reverse-engineer web APIs from browser captures (HAR): routes, schemas, auth and pagination as OpenAPI 3.1 or readable reports."
+description = "Reverse-engineer web APIs from your browser: record a session, get a Python client that runs, check it against the live site, export OpenAPI 3.1."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
@@ -24,6 +24,8 @@ dependencies = [
     "pyyaml>=6.0",
     "rich>=13.7",
     "textual>=8.2.8",
+    "httpx>=0.27",  # verify: runs the generated client
+    "websockets>=14",  # record: speaks the DevTools protocol
 ]
 
 [project.urls]
@@ -43,7 +45,6 @@ dev = [
     "pyright>=1.1.390",
     "openapi-spec-validator>=0.7",
     "types-pyyaml>=6.0",
-    "httpx>=0.27",  # runs the generated clients in tests
 ]
 
 [build-system]

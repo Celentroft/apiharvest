@@ -4,13 +4,39 @@ All notable changes are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [0.2.1] - unreleased
+## [0.3.0] - unreleased
+
+Capture in one command, and check that the client works.
+
+### Added
+
+- **`apiharvest record <url>`**: opens Chrome, Edge, Chromium or Brave with an empty profile
+  and saves what the site sends. No DevTools and no export step: close the window to finish.
+  Passwords typed into forms are blanked, and the default `captures/` folder ignores itself
+  in git.
+- **`apiharvest verify`**: calls the generated client's `GET` endpoints on the live site and
+  says which answer, which fail and which changed shape since the capture. Writes are never
+  sent, and it asks before sending. It exits 1 when a call fails (`--strict`: also when an
+  answer changed), so it can run on a schedule.
+
+### Security
+
+- **A crafted HAR could make the generated client run code when imported.** Text from a
+  capture could end a docstring early. Everything read from a capture now stays text. This
+  affects `apiharvest sdk` in 0.2.0: upgrade, and do not run a client it generated from a
+  capture someone else gave you.
+- The generated client gave `token`, `cookies` and API keys to every host it called (several
+  hosts appear with `--host` or `--all-hosts`). They now go only to the site and to the hosts
+  the capture sent credentials to (`AUTH_HOSTS`).
 
 ### Fixed
 
-- Privacy: short ids (`rep_81`), slugs and user names no longer stay in paths or object
-  keys when the traffic itself names them: a body holds them as an `id`, or as a `slug` or
-  `login` and they follow a collection (`/users/antirez`).
+- The generated client failed to import for a route starting with a digit (`/2fa`), an API key
+  named like a client argument (`?token=`), braces in a path, or a GraphQL query ending with
+  a quote.
+- Privacy: short ids (`rep_81`), slugs and user names no longer stay in paths or object keys
+  when the traffic itself names them: a body holds them as an `id`, or as a `slug` or `login`
+  and they follow a collection (`/users/antirez`).
 
 ## [0.2.0] - 2026-12-22
 

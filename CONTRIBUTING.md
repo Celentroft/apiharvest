@@ -48,7 +48,8 @@ uv run pytest
 | `src/apiharvest/ingest/` | HAR parsing and noise filtering |
 | `src/apiharvest/infer/` | Route templating, schema inference, auth and pagination detection |
 | `src/apiharvest/model.py` | `ApiModel`, the single model every output reads from |
-| `src/apiharvest/emit/` | OpenAPI and report writers |
+| `src/apiharvest/emit/` | OpenAPI, report and client writers |
+| `src/apiharvest/live/` | `record` (drives a browser) and `verify` (calls the live site) |
 | `src/apiharvest/ui.py`, `cli.py` | Terminal UI and commands |
 
 ## Privacy rule for code

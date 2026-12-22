@@ -29,11 +29,11 @@ _NOT_API_TYPES = frozenset({
     "preflight", "csp_violation_report",
     "ping",  # navigator.sendBeacon: analytics and RUM, not part of the API
 })  # fmt: skip
-_JSONP_PARAMS = frozenset({"callback", "jsonp", "jsoncallback", "cb"})
+JSONP_PARAMS = frozenset({"callback", "jsonp", "jsoncallback", "cb"})
 _DEV_SOCKET = re.compile(r"(_next/webpack-hmr|sockjs-node|__vite|/__webpack|livereload)")
 _NOT_API_MIMES = ("application/speculationrules", "text/css", "text/javascript")
 _FORM_MIMES = ("application/x-www-form-urlencoded", "multipart/")
-_PASSWORD_FIELD = re.compile(r"passw|passcode|^pwd$|^pass$|\[(pwd|pass)\]", re.IGNORECASE)
+PASSWORD_FIELD = re.compile(r"passw|passcode|passphrase|pwd|^pass$|\[pass\]", re.IGNORECASE)
 
 
 def is_api_call(exchange: Exchange) -> bool:
@@ -42,7 +42,7 @@ def is_api_call(exchange: Exchange) -> bool:
         return bool(exchange.messages) and not _DEV_SOCKET.search(exchange.path)
     if exchange.protocol == "jsonp":
         return exchange.method in API_METHODS and any(
-            name.lower() in _JSONP_PARAMS for name, _ in exchange.query
+            name.lower() in JSONP_PARAMS for name, _ in exchange.query
         )
     if exchange.method not in API_METHODS or exchange.status == 0:
         return False
@@ -86,7 +86,7 @@ def _is_sign_in(exchange: Exchange) -> bool:
         and 200 <= exchange.status < 400
         and (exchange.request_mime or "").startswith(_FORM_MIMES)
         and isinstance(fields, dict)
-        and any(_PASSWORD_FIELD.search(name) for name in cast(dict[str, object], fields))
+        and any(PASSWORD_FIELD.search(name) for name in cast(dict[str, object], fields))
     )
 
 

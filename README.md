@@ -5,16 +5,19 @@
 [![Python](https://img.shields.io/pypi/pyversions/apiharvest)](https://pypi.org/project/apiharvest/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/Celentroft/apiharvest/blob/main/LICENSE)
 
-**Reverse-engineer any web API from your browser's network tab.**
-Export a HAR from DevTools and get the routes, typed schemas, auth, pagination and **call
-chains**, as a **Python client that runs**, an OpenAPI 3.1 spec or a readable report.
-Offline and deterministic: no LLM, nothing leaves your machine.
+**Reverse-engineer any web API by using the site.**
+Browse it in a window apiharvest opens (or export a HAR from DevTools) and get the routes,
+typed schemas, auth, pagination and **call chains**, as a **Python client that runs and is
+checked against the live site**, an OpenAPI 3.1 spec or a readable report.
+Local and deterministic: no LLM, no account; your captures never leave your machine.
 
 <!-- Demo video (motion design) goes here. -->
 
 ![apiharvest explore on the bundled JSONPlaceholder capture](https://raw.githubusercontent.com/Celentroft/apiharvest/main/docs/explore.svg)
 
 ```console
+$ apiharvest record shop.example.com      # browse, sign in, close the window
+$ apiharvest verify capture.har           # call the client on the live site
 $ apiharvest explore capture.har          # full-screen browser for the whole API
 $ apiharvest inspect capture.har          # colourful overview in the terminal
 $ apiharvest show capture.har "GET /users/{user_id}"   # schemas as trees
@@ -29,6 +32,55 @@ Reversing an undocumented API usually means hours in DevTools, copying URLs by h
 guessing which fields are optional. Then you end up with a throwaway script, no docs and no types.
 
 apiharvest reads what your browser already recorded and works it out.
+
+## Record, generate, verify
+
+```console
+apiharvest record shop.example.com
+apiharvest sdk captures/shop.example.com.har -o client.py
+apiharvest verify captures/shop.example.com.har
+```
+
+A generated client is a guess until something calls it. `verify` calls it:
+
+```console
+$ apiharvest verify examples/jsonplaceholder.har
+  note 8 GET requests (plus those that fetch ids) to https://jsonplaceholder.typicode.com, without credentials. Writes are never sent.
+  Send them? [y/N]: y
+  ✓ GET    /posts  200  0.02s
+  ✓ GET    /posts/{post_id}  200  0.02s
+  ✓ GET    /users/{user_id}/todos  200  0.03s
+  …
+  - GET    /albums/{album_id}/photos
+      needs an argument nothing in the capture gives
+
+  8 ok · 0 changed · 0 failed · 1 not tried
+```
+
+### `record`: no DevTools, no export
+
+- It drives the Chrome, Edge, Chromium or Brave you already have, in a separate window with an
+  empty profile: no extension, no proxy, no certificate, and none of your own cookies.
+  Close the window (or press Ctrl+C) to save `captures/<host>.har`.
+- The capture has what a default DevTools export leaves out: cookies and `Authorization`
+  headers, along with response bodies and WebSocket messages.
+- Passwords typed into forms are blanked. Cookies and tokens are not: **the file is your
+  session**, so do not share or commit it.
+- Some sign-in providers may refuse a browser that another program can drive. Export a HAR
+  from your own browser there.
+
+### `verify`: does the client still work?
+
+- **Only `GET` requests are sent**, one at a time, after you agree (`--yes` to skip the
+  question). A `GET` whose path says it changes something (`/logout`, `/delete`…) is left out.
+  A site can still hide a change behind an innocent `GET`: use a test account if in doubt.
+- Calls are signed with the cookies and tokens of the capture (`--no-session` to go without).
+  They go only to the site and the hosts the capture sent them to.
+- Each endpoint is `ok`, `changed` (a field is gone or has another type), `failed`, or not
+  tried, with the reason. Only routes, statuses and field names are printed.
+- It exits 1 when a call fails (`--strict`: also when an answer changed), so a scheduled run
+  tells you when the site moves. `-o results.json` keeps the details; `--limit` and `--delay`
+  keep it polite.
 
 ## From capture to working client
 
@@ -132,6 +184,8 @@ Python 3.12 or newer.
 
 ## Usage
 
+The short way is `apiharvest record <url>`. To capture from your own browser instead:
+
 1. Open DevTools (F12) and go to **Network**. Tick **Preserve log**, then use the site normally.
 2. Click the **Export HAR** icon (the down arrow), or right-click a request and choose
    **Save all as HAR**.
@@ -142,6 +196,8 @@ Python 3.12 or newer.
 
 | Command | What you get |
 |---|---|
+| `apiharvest record shop.example.com` | A capture of what you do in a separate browser window |
+| `apiharvest verify capture.har` | Which endpoints answer today, which fail, which changed shape |
 | `apiharvest explore capture.har` | Full-screen explorer (see below) |
 | `apiharvest inspect capture.har` | Summary panel, hosts, every endpoint with statuses, return types, auth and paging notes |
 | `apiharvest show capture.har users` | Details of matching endpoints: parameters, body and responses as schema trees |
@@ -234,7 +290,8 @@ HAR ─► ingest (parse, decode, filter, pick host) ─► infer (route trie, s
 
 ## Privacy
 
-No captured ids, tokens, cookies or bodies are ever written. Path segments and object keys
+No captured id, token, cookie or body is ever written to an output: spec, report, client or
+terminal. The capture itself does hold them, `record`'s included. Path segments and object keys
 that hold data (ids, emails, tokens, paths, and whatever a body names as an `id` or `slug`)
 are templated, and uploaded file names and contents are dropped. Chains are compared in
 memory: only the places are kept. A value nothing marks as data can still read like a route
@@ -252,8 +309,9 @@ before you share it.
 
 ## Responsible use
 
-apiharvest only analyses traffic you captured yourself. It does not bypass authentication,
-rate limits or bot protection. Respect the terms of the services you study.
+Use apiharvest on traffic you captured yourself. It does not bypass authentication, rate
+limits or bot protection. `verify` sends real requests: run it only where you are allowed to
+automate, and respect the terms of the services you study.
 HAR files contain your cookies and tokens: never share or commit raw captures
 (the bundled `.gitignore` ignores `*.har`).
 
@@ -262,8 +320,10 @@ HAR files contain your cookies and tokens: never share or commit raw captures
 - [x] HAR to OpenAPI 3.1, reports, terminal UI, auth and pagination detection
 - [x] `apiharvest sdk`: typed Python client with call chains; several captures merged
 - [x] GraphQL, JSON-RPC, WebSocket, event streams; full-screen explorer and code snippets
+- [x] `apiharvest record` and `apiharvest verify`: capture in one command, check the client live
+- [ ] `apiharvest diff`: compare two captures of a site, fail CI on breaking changes
+- [ ] MCP server: give an AI agent the endpoints, with a confirmation before writes
 - [ ] Generated tests from captured responses
-- [ ] `apiharvest drift`: compare a new capture against a spec, fail CI on breaking changes
 - [ ] Native mitmproxy flow files
 
 ## Development

@@ -10,6 +10,9 @@ terminal:
 - personal data such as an email address, a name or an id taken from a real capture;
 - a request or response body, or a header value.
 
+So is a generated client that runs anything taken from a capture, or that sends credentials to
+a host the capture did not send them to; and a `verify` run that sends a write.
+
 Crashes or hangs on a crafted HAR file are also in scope.
 
 ## How to report

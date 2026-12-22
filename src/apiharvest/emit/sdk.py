@@ -47,6 +47,23 @@ def to_sdk(report: Json) -> str:
     return _Generator(report).module()
 
 
+@dataclass(frozen=True, slots=True)
+class Read:
+    """A ``GET`` of the generated client, and whether it can be called with no argument."""
+
+    operation: str  # "GET /users/{user_id}"
+    path: str
+    method: str  # name in the client
+    alone: bool
+    streams: bool
+
+
+def client_and_reads(report: Json) -> tuple[str, list[Read]]:
+    """The client's source, with the reads ``verify`` may try."""
+    generator = _Generator(report)
+    return generator.module(), generator.reads()
+
+
 @dataclass(slots=True)
 class _Argument:
     name: str  # Python name
@@ -81,9 +98,8 @@ class _Generator:
             name: cast(Json, entry["schema"])
             for name, entry in cast(dict[str, Json], report["schemas"]).items()
         }
-        self.types = {
-            name: f"{name}Model" if name in _RESERVED_TYPES else name for name in self.schemas
-        }
+        taken = set[str]()
+        self.types = {name: _unique(_class_name(name), taken) for name in self.schemas}
         self.methods = self._method_names()
         self.used_names = set(self.methods.values())
         self.by_key = {f"{e['method']} {e['path']}": e for e in self.endpoints}
@@ -126,10 +142,35 @@ class _Generator:
         head += [f"from typing import {', '.join(typing)}", "from urllib.parse import quote"]
         head += ["", "import httpx", "", f"BASE_URL = {_literal(self.base)}"]
         head.append('USER_AGENT = "apiharvest-client"')
+        trusted = _literal(self._trusted_hosts())
+        head.append(f"AUTH_HOSTS = frozenset[str]({trusted})  # other hosts given credentials")
         for document in self.documents:
             head += ["", document]
         source = "\n".join([*head, body, "", RUNTIME.strip("\n"), ""])
         return source + self._main()
+
+    def reads(self) -> list[Read]:
+        result: list[Read] = []
+        for endpoint in self.endpoints:
+            if endpoint["method"] != "GET" or endpoint.get("protocol") == "ws":
+                continue
+            key = f"{endpoint['method']} {endpoint['path']}"
+            streams = _mime(endpoint) == "text/event-stream"
+            alone = self._callable_alone(key)
+            path = str(endpoint["path"])
+            result.append(Read(key, path, self.methods[key], alone, streams))
+        return result
+
+    def _trusted_hosts(self) -> list[str]:
+        """Hosts other than the site that the capture sent credentials to."""
+        ours = urlsplit(self.base).hostname
+        hosts = {
+            urlsplit(host).hostname
+            for endpoint in self.endpoints
+            if endpoint["security"]
+            for host in cast(list[str], endpoint["hosts"])[:1]
+        }
+        return sorted(h for h in hosts if h and h != ours)
 
     def _docstring(self, skipped: list[str]) -> list[str]:
         lines = [
@@ -141,7 +182,7 @@ class _Generator:
             "Needs Python 3.11+ and httpx (pip install httpx).",
         ]
         if skipped:
-            lines += ["", f"WebSocket channels are not generated: {', '.join(skipped)}."]
+            lines += ["", f"WebSocket channels are not generated: {_clean(', '.join(skipped))}."]
         return [*lines, '"""']
 
     def _main(self) -> str:
@@ -240,7 +281,8 @@ class _Generator:
         ]
         if basic:
             lines.append("        auth: tuple[str, str] | None = None,")
-        names = {str(s["name"]): _identifier(str(s["name"])) for s in keys}
+        taken = {"self", "base_url", "token", "auth", "headers", "cookies", "timeout"}
+        names = {str(s["name"]): _unique(_identifier(str(s["name"])), taken) for s in keys}
         lines += [f"        {python}: str | None = None," for python in names.values()]
         lines += [
             "        headers: dict[str, str] | None = None,",
@@ -253,7 +295,10 @@ class _Generator:
             "            cookies=cookies,",
             "            timeout=timeout,",
             "            follow_redirects=True,",
-            '            event_hooks={"response": [self._take_over_cookies]},',
+            "            event_hooks={",
+            '                "request": [self._guard],',
+            '                "response": [self._take_over_cookies],',
+            "            },",
         ]
         if basic:
             lines.append("            auth=auth,")
@@ -606,8 +651,10 @@ class _Generator:
         document = graphql.get("document")
         if isinstance(document, str):
             constant = f"QUERY_{snake(self.methods[f'POST {endpoint["path"]}']).upper()}"
-            escaped = document.replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
-            self.documents.append(f'{constant} = """\\\n{escaped}"""')
+            text = _encodable(document).replace("\x00", "")
+            escaped = text.replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
+            # The last line break is escaped away: a quote ending the query stays inside.
+            self.documents.append(f'{constant} = """\\\n{escaped}\\\n"""')
             result.append(("query", constant))
         elif graphql.get("persisted"):
             query = {"persistedQuery": {"version": 1, "sha256Hash": graphql["persisted"]}}
@@ -864,15 +911,21 @@ def _wrap(argument: str) -> str:
 
 
 def _template(route: str, names: dict[str, str]) -> str:
-    """A URL literal, with ``{wire}`` placeholders replaced by quoted arguments."""
-    escaped = route.replace("\\", "\\\\").replace('"', '\\"')
-    if not _PLACEHOLDER.search(escaped):
-        return f'"{escaped}"'
-    filled = _PLACEHOLDER.sub(
-        lambda m: f"{{_segment({names[m.group(1)]})}}" if m.group(1) in names else m.group(),
-        escaped,
-    )
-    return f'f"{filled}"'
+    """A URL literal, with ``{wire}`` placeholders replaced by quoted arguments.
+
+    The route comes from the capture: everything else in it, braces included, stays text.
+    """
+    pieces = _PLACEHOLDER.split(route)  # text, wire, text, wire, ..., text
+    if not any(wire in names for wire in pieces[1::2]):
+        return _literal(route)
+    parts: list[str] = []
+    for index, piece in enumerate(pieces):
+        if index % 2 and piece in names:
+            parts.append(f"{{_segment({names[piece]})}}")
+        else:
+            text = f"{{{piece}}}" if index % 2 else piece
+            parts.append(_literal(text)[1:-1].replace("{", "{{").replace("}", "}}"))
+    return f'f"{"".join(parts)}"'
 
 
 def _path(parts: list[str]) -> str:
@@ -895,6 +948,13 @@ def _union(kinds: Iterable[str]) -> str:
     return " | ".join(unique) or "Any"
 
 
+def _class_name(name: str) -> str:
+    """A schema name as a Python class: ``/2fa`` gives ``2faResponse``, which is not one."""
+    if name in _RESERVED_TYPES:
+        return f"{name}Model"
+    return name if name.isidentifier() and not keyword.iskeyword(name) else f"Model{name}"
+
+
 def _identifier(name: str) -> str:
     text = re.sub(r"\W+", "_", snake(name)).strip("_") or "value"
     if text[0].isdigit():
@@ -913,7 +973,7 @@ def _unique(name: str, used: set[str]) -> str:
 def _literal(value: object) -> str:
     """A Python literal with double quotes."""
     if isinstance(value, str):
-        return json.dumps(value, ensure_ascii=False)
+        return json.dumps(_encodable(value), ensure_ascii=False)
     if isinstance(value, dict):
         items = cast(Json, value).items()
         return "{" + ", ".join(f"{_literal(k)}: {_literal(v)}" for k, v in items) + "}"
@@ -922,6 +982,12 @@ def _literal(value: object) -> str:
     return repr(value)
 
 
+def _encodable(text: str) -> str:
+    """Without the lone surrogates JSON allows and a source file cannot hold."""
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
 def _clean(text: str) -> str:
-    """Safe inside a docstring."""
-    return text.replace("\\", "/").replace('"""', "'''")
+    """Safe inside a docstring: no quote, backslash or control character."""
+    printable = "".join(c if c.isprintable() or c == "\n" else " " for c in text)
+    return printable.replace("\\", "/").replace('"', "'")

@@ -91,11 +91,15 @@ class _Ledger:
         default_factory=dict[tuple[str, str, str], Counter[Source]]
     )
     weak: set[tuple[str, str, str]] = field(default_factory=set[tuple[str, str, str]])
+    ids: frozenset[str] = frozenset()
 
 
-def trace(calls: Sequence[Call]) -> dict[str, list[Need]]:
-    """For each endpoint, the inputs whose values were read from an earlier response."""
-    ledger = _Ledger()
+def trace(calls: Sequence[Call], ids: frozenset[str] = frozenset()) -> dict[str, list[Need]]:
+    """For each endpoint, the inputs whose values were read from an earlier response.
+
+    ``ids``: identifiers that must not show up in a path when they are object keys.
+    """
+    ledger = _Ledger(ids=ids)
     for _, sending, call in sorted(_timeline(calls), key=lambda event: (event[0], event[1])):
         if sending:
             _send(ledger, call)
@@ -130,7 +134,7 @@ def _timeline(calls: Sequence[Call]) -> Iterator[tuple[tuple[int, float], bool, 
 
 def _send(ledger: _Ledger, call: Call) -> None:
     exchange = call.exchange
-    for location, name, value in _inputs(exchange, call.params):
+    for location, name, value in _inputs(exchange, call.params, ledger.ids):
         strength = _strength(value)
         if strength is None:
             continue
@@ -179,8 +183,9 @@ def _choose(
 
 def _receive(ledger: _Ledger, call: Call) -> None:
     exchange = call.exchange
-    own = {value for _, _, value in _inputs(exchange, call.params)}  # echoes teach nothing
-    origin = "" if call.key else call.label or _describe(exchange)
+    inputs = _inputs(exchange, call.params, ledger.ids)
+    own = {value for _, _, value in inputs}  # echoes teach nothing
+    origin = "" if call.key else call.label or _describe(exchange, ledger.ids)
 
     def give(kind: str, path: tuple[str, ...], value: str) -> None:
         if value in own or value in ledger.asked or _strength(value) is None:
@@ -193,7 +198,7 @@ def _receive(ledger: _Ledger, call: Call) -> None:
     if exchange.status >= 400:
         return
     if exchange.response_body is not None:
-        for path, value in _leaves(exchange.response_body.value):
+        for path, value in _leaves(exchange.response_body.value, ledger.ids):
             give("json", path, value)
     for name, value in exchange.response_headers.items():
         if name.startswith("x-") or name in ("authorization", "etag"):
@@ -205,7 +210,7 @@ def _receive(ledger: _Ledger, call: Call) -> None:
 
 
 def _inputs(
-    exchange: Exchange, params: tuple[tuple[str, str], ...]
+    exchange: Exchange, params: tuple[tuple[str, str], ...], ids: frozenset[str]
 ) -> Iterator[tuple[str, str, str]]:
     for name, value in params:
         yield "path", name, value
@@ -219,11 +224,11 @@ def _inputs(
         elif not (name in _BROWSER_HEADERS or name.startswith(("sec-", "if-", ":"))):
             yield "header", name, value
     if exchange.request_body is not None:
-        for path, value in _leaves(exchange.request_body.value):
+        for path, value in _leaves(exchange.request_body.value, ids):
             yield "body", ".".join(path), value
 
 
-def _leaves(value: object) -> Iterator[tuple[tuple[str, ...], str]]:
+def _leaves(value: object, ids: frozenset[str]) -> Iterator[tuple[tuple[str, ...], str]]:
     """``(path, value)`` for every string and integer of a JSON document."""
     stack: list[tuple[tuple[str, ...], object]] = [((), value)]
     count = 0
@@ -231,7 +236,7 @@ def _leaves(value: object) -> Iterator[tuple[tuple[str, ...], str]]:
         path, node = stack.pop()
         if isinstance(node, dict):
             items = cast(dict[object, object], node)
-            dynamic = data_keys([str(k) for k in items])
+            dynamic = data_keys([str(k) for k in items], ids)
             for key, child in reversed(list(items.items())):
                 part = ANY if str(key) in dynamic else str(key)
                 stack.append(((*path, part), child))
@@ -305,10 +310,10 @@ def _source_order(source: Source) -> tuple[int, bool, int, str, tuple[str, ...]]
     )
 
 
-def _describe(exchange: Exchange) -> str:
+def _describe(exchange: Exchange, ids: frozenset[str]) -> str:
     """A request outside the model (a page, another host), with ids taken out of its path."""
     segments = exchange.path.split("/")
-    dynamic = data_keys([s for s in segments if s])
+    dynamic = data_keys([s for s in segments if s], ids)
     path = "/".join("{id}" if s in dynamic else s for s in segments)
     return f"{exchange.method} {exchange.origin}{path}"
 

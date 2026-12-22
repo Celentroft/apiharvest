@@ -235,8 +235,10 @@ HAR ─► ingest (parse, decode, filter, pick host) ─► infer (route trie, s
 ## Privacy
 
 No captured ids, tokens, cookies or bodies are ever written. Path segments and object keys
-that hold data (ids, emails, tokens, paths) are templated, and uploaded file names and
-contents are dropped. Chains are compared in memory: only the places are kept.
+that hold data (ids, emails, tokens, paths, and whatever a body names as an `id` or `slug`)
+are templated, and uploaded file names and contents are dropped. Chains are compared in
+memory: only the places are kept. A value nothing marks as data can still read like a route
+word: check a generated file before sharing it.
 
 Some observed strings are application code or vocabulary, and do appear:
 

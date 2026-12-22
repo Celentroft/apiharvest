@@ -4,6 +4,14 @@ All notable changes are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - unreleased
+
+### Fixed
+
+- Privacy: short ids (`rep_81`), slugs and user names no longer stay in paths or object
+  keys when the traffic itself names them: a body holds them as an `id`, or as a `slug` or
+  `login` and they follow a collection (`/users/antirez`).
+
 ## [0.2.0] - 2026-12-22
 
 From capture to a working client.

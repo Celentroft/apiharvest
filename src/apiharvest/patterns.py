@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from collections.abc import Iterable
+from dataclasses import dataclass
 from itertools import pairwise
+from typing import cast
 
 _INT = re.compile(r"^\d+$")
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
@@ -56,12 +59,53 @@ def id_kind(segment: str) -> str | None:
     return None
 
 
+# Fields whose values name a thing: "id", "_id", "uuid", "report_id", "reportId".
+_ID_FIELD = re.compile(r"^(_?id|uuid|guid)$|_(id|uuid)$|[a-z0-9](Id|ID)$")
+_NAME_FIELDS = frozenset({"slug", "login", "username", "handle"})
+_VERSION_WORD = re.compile(r"^v\d+$", re.IGNORECASE)
+_MAX_VISITED = 20_000  # values read per document
+
+
+@dataclass(frozen=True, slots=True)
+class Known:
+    """Values the traffic itself calls identifiers: data, even when they read like words."""
+
+    ids: frozenset[str] = frozenset()  # held by an id field, with a digit: "rep_81"
+    names: frozenset[str] = frozenset()  # slugs and user names: data only after a collection
+
+
+def known_values(documents: Iterable[object]) -> Known:
+    """Read the identifiers out of bodies and query strings (``{name: value}``)."""
+    ids: set[str] = set()
+    names: set[str] = set()
+    for document in documents:
+        stack: list[tuple[str, object]] = [("", document)]
+        visited = 0
+        while stack and visited < _MAX_VISITED:
+            field, value = stack.pop()
+            visited += 1
+            if isinstance(value, dict):
+                stack.extend((str(k), v) for k, v in cast(dict[object, object], value).items())
+            elif isinstance(value, list):
+                stack.extend((field, v) for v in cast(list[object], value))
+            elif isinstance(value, str) and len(value) >= 2:
+                if field in _NAME_FIELDS:
+                    names.add(value)
+                elif (
+                    _ID_FIELD.search(field)
+                    and _DIGIT.search(value)
+                    and not _VERSION_WORD.match(value)
+                ):
+                    ids.add(value)
+    return Known(frozenset(ids), frozenset(names))
+
+
 _LONG_NUMBER = re.compile(r"\d{5,}")
 _DIGITS = re.compile(r"\d+")
 _KEY_SHAPE_MIN = 4  # keys sharing one digit pattern before they read as data
 
 
-def data_keys(keys: list[str]) -> set[str]:
+def data_keys(keys: list[str], ids: frozenset[str] = frozenset()) -> set[str]:
     """Object keys that are captured values rather than field names.
 
     A field name never reaches the output when it holds data: an id or token (``"1042"``,
@@ -69,7 +113,7 @@ def data_keys(keys: list[str]) -> set[str]:
     id (``"packs:promo-22"``), or one of many keys that differ only by a number
     (``"slot_1"`` ... ``"slot_12"``).
     """
-    found = {k for k in keys if _is_data_key(k)}
+    found = {k for k in keys if k in ids or _is_data_key(k)}
     shapes: dict[str, list[str]] = {}
     for key in keys:
         if _DIGITS.search(key):

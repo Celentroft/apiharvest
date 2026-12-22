@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: jsonplaceholder.typicode.com API
   version: 1.0.0
-  description: 'Inferred by apiharvest 0.2.0 from 15 captured requests. Review before relying on it: only
+  description: 'Inferred by apiharvest 0.2.1 from 15 captured requests. Review before relying on it: only
     observed behaviour is described.'
 servers:
 - url: https://jsonplaceholder.typicode.com

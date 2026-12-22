@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from typing import cast
 
@@ -15,7 +15,7 @@ from apiharvest.infer.paths import DEFAULT_THRESHOLD, KeyInfo, PathTemplater
 from apiharvest.infer.protocols import expand
 from apiharvest.infer.schema import Shape, coerce_scalar
 from apiharvest.ingest.har import Exchange
-from apiharvest.patterns import id_kind
+from apiharvest.patterns import Known, id_kind, known_values
 
 METHOD_ORDER = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "TRACE", "WS")
 EVENT_STREAM = "text/event-stream"
@@ -223,6 +223,7 @@ class ApiModel:
     unmatched: int = 0
     # endpoint key -> inputs whose values come from an earlier response
     needs: dict[str, list[Need]] = field(default_factory=dict[str, list[Need]])
+    ids: frozenset[str] = frozenset()  # identifiers seen in bodies: never written as names
 
     @property
     def paths(self) -> list[str]:
@@ -249,11 +250,12 @@ def build_model(
     traced = [Call(e) for e in context if (e.capture, e.order) not in modelled]
     exchanges = expand(exchanges)
     template_list = list(templates)
+    known = known_values(d for e in (*exchanges, *context) for d in _documents(e))
     by_host: dict[str, list[Exchange]] = {}
     for exchange in exchanges:
         by_host.setdefault(exchange.host, []).append(exchange)
     traced = [
-        replace(call, label=_label(call.exchange, by_host, threshold, template_list))
+        replace(call, label=_label(call.exchange, by_host, threshold, template_list, known))
         for call in traced
     ]
     templaters = {
@@ -261,6 +263,7 @@ def build_model(
             ((e.path, response_keys(e)) for e in group),
             threshold=threshold,
             templates=template_list,
+            known=known,
         )
         for host, group in by_host.items()
     }
@@ -295,7 +298,8 @@ def build_model(
         requests=calls,
         auth=dict(sorted(schemes.items())),
         unmatched=unmatched,
-        needs=trace(traced),
+        needs=trace(traced, known.ids),
+        ids=known.ids,
     )
 
 
@@ -304,13 +308,26 @@ def _label(
     by_host: dict[str, list[Exchange]],
     threshold: int,
     templates: list[str],
+    known: Known,
 ) -> str:
     """Name a page or another request, templating its path like the endpoints are."""
     # A prefix rule names leading values: apply it to the prefix page itself too.
     templates = templates + [t.removesuffix("/**") for t in templates if t.endswith("/**")]
     paths = [(e.path, None) for e in by_host.get(exchange.host, [])] + [(exchange.path, None)]
-    resolved = PathTemplater(paths, threshold=threshold, templates=templates).resolve(exchange.path)
+    templater = PathTemplater(paths, threshold=threshold, templates=templates, known=known)
+    resolved = templater.resolve(exchange.path)
     return f"{exchange.method} {exchange.origin}{resolved.template}" if resolved else ""
+
+
+def _documents(exchange: Exchange) -> Iterator[object]:
+    """Everything a call carries that may name an identifier."""
+    for body in (exchange.request_body, exchange.response_body):
+        if body is not None:
+            yield body.value
+    for message in exchange.messages or ():
+        yield message.value
+    for name, value in exchange.query:
+        yield {name: value}
 
 
 def response_keys(exchange: Exchange) -> KeyInfo | None:

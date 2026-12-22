@@ -5,6 +5,8 @@ into a single parameter child when:
 
 * a child segment looks like an identifier or a captured value (integer, UUID, hex,
   ``cus_...``, JWT, email, long token), or
+* the traffic calls it one: a body holds it as an ``id`` (``rep_81``), or as a slug or user
+  name and it follows a collection (``/users/antirez``), or
 * at least ``threshold`` plain-word siblings have subtrees of the same structure, child
   names ignored, AND there is evidence they are values rather than distinct endpoints:
   their responses share most JSON fields (``/repos/torvalds/linux``,
@@ -23,9 +25,10 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from urllib.parse import unquote
 
 from apiharvest.naming import singular, snake
-from apiharvest.patterns import id_kind
+from apiharvest.patterns import Known, id_kind
 
 PARAM = "{}"
 DEFAULT_THRESHOLD = 8
@@ -88,6 +91,7 @@ class PathTemplater:
         *,
         threshold: int = DEFAULT_THRESHOLD,
         templates: Iterable[str] = (),
+        known: Known | None = None,
     ) -> None:
         """``paths`` are plain paths, or ``(path, response key info)`` pairs.
 
@@ -120,7 +124,7 @@ class PathTemplater:
             if self._match_explicit(path) is None:
                 self._insert(split_path(path), info)
         # Without any response info (plain paths), fold on structure alone.
-        _collapse(self._root, threshold, depth=0, evidence=evidence)
+        _collapse(self._root, threshold, depth=0, evidence=evidence, known=known or Known())
         _assign_names(self._root, None, frozenset())
 
     def resolve(self, path: str) -> Resolved | None:
@@ -215,17 +219,32 @@ def _compile_template(template: str) -> _Explicit:
     return _Explicit("/" + "/".join(segments), regex, tuple(names), literals)
 
 
-def _collapse(node: _Node, threshold: int, depth: int, *, evidence: bool) -> None:
-    for child in list(node.children.values()):
-        _collapse(child, threshold, depth + 1, evidence=evidence)
+def _collapse(
+    node: _Node,
+    threshold: int,
+    depth: int,
+    *,
+    evidence: bool,
+    known: Known,
+    word: str = PARAM,
+) -> None:
+    """``word`` is the segment that leads to ``node``."""
+    for key, child in list(node.children.items()):
+        _collapse(child, threshold, depth + 1, evidence=evidence, known=known, word=key)
 
     id_keys = [
         k
         for k, child in node.children.items()
-        if k != PARAM and id_kind(k) is not None and not _is_version(k, child, depth)
+        if k != PARAM
+        and (id_kind(k) is not None or unquote(k) in known.ids)
+        and not _is_version(k, child, depth)
     ]
     if id_keys:
-        _absorb(node, id_keys, "id", threshold, depth, evidence=evidence)
+        _absorb(node, id_keys, "id", threshold, depth, evidence=evidence, known=known)
+    if _is_collection(word):
+        named = [k for k in node.children if k != PARAM and unquote(k) in known.names]
+        if named:
+            _absorb(node, named, "name", threshold, depth, evidence=evidence, known=known)
 
     if threshold <= 0:
         return
@@ -241,7 +260,13 @@ def _collapse(node: _Node, threshold: int, depth: int, *, evidence: bool) -> Non
         and (not evidence or _behave_like_values([node.children[k] for k in keys]))
     ]
     if foldable:
-        _absorb(node, max(foldable, key=len), "name", threshold, depth, evidence=evidence)
+        widest = max(foldable, key=len)
+        _absorb(node, widest, "name", threshold, depth, evidence=evidence, known=known)
+
+
+def _is_collection(word: str) -> bool:
+    """``users``, ``products``: what follows names one of them."""
+    return word != PARAM and not _NAMELESS.match(word) and singular(word) != word
 
 
 def _behave_like_values(members: list[_Node]) -> bool:
@@ -281,7 +306,14 @@ def _is_version(key: str, child: _Node, depth: int) -> bool:
 
 
 def _absorb(
-    node: _Node, keys: list[str], kind: str, threshold: int, depth: int, *, evidence: bool
+    node: _Node,
+    keys: list[str],
+    kind: str,
+    threshold: int,
+    depth: int,
+    *,
+    evidence: bool,
+    known: Known,
 ) -> None:
     param = node.children.get(PARAM)
     if param is None:
@@ -291,7 +323,7 @@ def _absorb(
     for key in keys:
         _merge(param, node.children.pop(key))
     # Merged subtrees may now hold identifier or same-shape siblings side by side.
-    _collapse(param, threshold, depth + 1, evidence=evidence)
+    _collapse(param, threshold, depth + 1, evidence=evidence, known=known)
 
 
 def _merge(dst: _Node, src: _Node) -> None:

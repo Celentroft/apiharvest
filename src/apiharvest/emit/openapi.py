@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from http import HTTPStatus
 from typing import cast
 
@@ -38,6 +39,7 @@ def to_openapi(
     options: InferOptions = DEFAULT_OPTIONS,
     components: bool = True,
 ) -> dict[str, object]:
+    options = replace(options, ids=model.ids)
     registry = Components(enabled=components)
     paths: dict[str, dict[str, object]] = {}
     used_ids: set[str] = set()

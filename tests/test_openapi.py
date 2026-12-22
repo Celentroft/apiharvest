@@ -1,3 +1,4 @@
+import json
 from typing import Any
 
 import pytest
@@ -268,3 +269,15 @@ def test_cached_304_body_is_modelled_as_200_and_html_as_text() -> None:
     assert list(cached) == ["200"]
     html = document["paths"]["/partials/links"]["get"]["responses"]["200"]["content"]
     assert html == {"text/html": {"schema": {"type": "string"}}}
+
+
+def test_short_ids_are_never_written() -> None:
+    base = "https://api.test/api"
+    exchanges = parse_har(har(
+        entry("GET", f"{base}/reports", response={"items": [{"id": "rep_81"}],
+                                                  "totals": {"rep_81": 3}}),
+        entry("GET", f"{base}/reports/rep_81", response={"id": "rep_81", "lines": []}),
+    )).exchanges  # fmt: skip
+    model = build_model(exchanges)
+    assert "/api/reports/{report_id}" in model.paths
+    assert "rep_81" not in json.dumps(to_openapi(model))

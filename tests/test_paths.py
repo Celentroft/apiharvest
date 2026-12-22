@@ -1,7 +1,7 @@
 import pytest
 
 from apiharvest.infer.paths import PathTemplater
-from apiharvest.patterns import data_keys, id_kind
+from apiharvest.patterns import Known, data_keys, id_kind, known_values
 
 
 def templates(paths: list[str], **kwargs: object) -> dict[str, str]:
@@ -267,3 +267,28 @@ def test_bad_prefix_templates(bad: str) -> None:
 )
 def test_data_keys(keys: list[str], expected: set[str]) -> None:
     assert data_keys(keys) == expected
+
+
+@pytest.mark.parametrize("field", ["id", "report_id", "reportId", "uuid"])
+def test_a_short_id_the_traffic_names_becomes_a_parameter(field: str) -> None:
+    known = known_values([{"data": [{field: "rep_81"}]}])
+    templater = PathTemplater(["/api/reports", "/api/reports/rep_81"], known=known)
+    resolved = templater.resolve("/api/reports/rep_81")
+    assert resolved is not None and resolved.template == "/api/reports/{report_id}"
+
+
+def test_slugs_and_user_names_follow_a_collection_only() -> None:
+    known = known_values([{"items": [{"slug": "blue-shirt"}, {"login": "search"}]}])
+    templater = PathTemplater(
+        ["/api/products/blue-shirt", "/api/search", "/api/settings/top_10"], known=known
+    )
+    products = templater.resolve("/api/products/blue-shirt")
+    assert products is not None and products.template == "/api/products/{product}"
+    for path in ("/api/search", "/api/settings/top_10"):  # routes, not values
+        resolved = templater.resolve(path)
+        assert resolved is not None and resolved.template == path
+
+
+def test_words_stay_words_without_a_digit_or_in_other_fields() -> None:
+    documents = [{"id": "settings"}, {"title": "step_2"}, {"id": "v2"}]
+    assert known_values(documents) == Known()

@@ -46,6 +46,7 @@ type Schema = dict[str, object]
 class InferOptions:
     enums: bool = True  # enum values and union tags (vocabulary words only, see module doc)
     max_enum: int = 12  # most distinct values an enum may have
+    ids: frozenset[str] = frozenset()  # object keys that are one of these are data
 
 
 DEFAULT_OPTIONS = InferOptions()
@@ -192,7 +193,7 @@ class Shape:
         return {"type": kind}
 
     def _object_schema(self, options: InferOptions) -> Schema:
-        if not data_keys(list(self.properties)):
+        if not data_keys(list(self.properties), options.ids):
             union = self._tagged_union(options)
             if union is not None:
                 return union
@@ -221,7 +222,7 @@ class Shape:
         keys = list(self.properties)
         # Keys that hold data ({"1042": {...}}, {"assets/img": ...}) never become property
         # names: that would leak captured values. They are described as a map instead.
-        dynamic = data_keys(keys)
+        dynamic = data_keys(keys, options.ids)
         fixed = [k for k in keys if k not in dynamic]
         schema: Schema = {"type": "object"}
         if fixed:

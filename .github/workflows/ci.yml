@@ -7,10 +7,11 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
@@ -18,7 +19,10 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: uv sync --locked
-      - run: uv run ruff check
-      - run: uv run ruff format --check
-      - run: uv run pyright
+      - name: Lint and types
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          uv run ruff check
+          uv run ruff format --check
+          uv run pyright
       - run: uv run pytest --cov --cov-report=term-missing

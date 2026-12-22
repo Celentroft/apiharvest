@@ -236,3 +236,32 @@ def test_merge_into_empty_keeps_format() -> None:
 def test_coerce_scalar(raw: str, value: object) -> None:
     assert coerce_scalar(raw) == value
     assert type(coerce_scalar(raw)) is type(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"total": 3, "item-1000000000001": 1, "item-1000000000002": 2},
+        {"name": "x", "assets/screenshots": {"n": 1}, "src/app": {"n": 2}},
+        {"ok": True, "packs:promo-22": 1},
+        {"count": 1, **{f"slot_{i}": i for i in range(6)}},
+    ],
+)
+def test_data_keys_never_become_property_names(value: dict[str, object]) -> None:
+    schema = infer(value)
+    fixed = set(schema.get("properties", {}))
+    assert fixed <= {"total", "name", "ok", "count"}
+    assert "additionalProperties" in schema
+
+
+def test_mixed_object_keeps_fixed_fields_and_maps_the_rest() -> None:
+    schema = infer({"total": 3, "item-1000000000001": {"n": 1}})
+    assert schema["properties"] == {"total": {"type": "integer"}}
+    assert schema["required"] == ["total"]
+    assert schema["additionalProperties"]["properties"] == {"n": {"type": "integer"}}
+
+
+def test_a_few_numbered_fields_stay_fields() -> None:
+    schema = infer({"line1": "a", "line2": "b", "line3": "c", "og:title": "t"})
+    assert set(schema["properties"]) == {"line1", "line2", "line3", "og:title"}
+    assert "additionalProperties" not in schema

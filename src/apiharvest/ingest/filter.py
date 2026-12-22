@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 
+from apiharvest.ingest.formats import is_binary_api_mime
 from apiharvest.ingest.har import Exchange
 
 # OPTIONS is a CORS preflight in browser captures; anything else is not valid in OpenAPI.
@@ -22,14 +24,23 @@ STATIC_EXTENSIONS = (
 
 
 _NOT_API_TYPES = frozenset({
-    "document", "stylesheet", "script", "font", "manifest", "media", "texttrack", "websocket",
+    "document", "stylesheet", "script", "font", "manifest", "media", "texttrack",
     "preflight", "csp_violation_report",
     "ping",  # navigator.sendBeacon: analytics and RUM, not part of the API
 })  # fmt: skip
+_JSONP_PARAMS = frozenset({"callback", "jsonp", "jsoncallback", "cb"})
+_DEV_SOCKET = re.compile(r"(_next/webpack-hmr|sockjs-node|__vite|/__webpack|livereload)")
 _NOT_API_MIMES = ("application/speculationrules", "text/css", "text/javascript")
 
 
 def is_api_call(exchange: Exchange) -> bool:
+    if exchange.protocol == "ws":
+        # Dev-server reload sockets carry nothing about the product's API.
+        return bool(exchange.messages) and not _DEV_SOCKET.search(exchange.path)
+    if exchange.protocol == "jsonp":
+        return exchange.method in API_METHODS and any(
+            name.lower() in _JSONP_PARAMS for name, _ in exchange.query
+        )
     if exchange.method not in API_METHODS or exchange.status == 0:
         return False
     if exchange.resource_type in _NOT_API_TYPES:
@@ -39,6 +50,8 @@ def is_api_call(exchange: Exchange) -> bool:
     mime = exchange.response_mime or ""
     if mime.startswith(_NOT_API_MIMES):
         return False
+    if _looks_like_fetch(exchange) and exchange.status < 400 and is_binary_api_mime(mime):
+        return True  # protobuf, gRPC-web, MessagePack: the body is not text, the call is real
     if (
         exchange.resource_type in ("xhr", "fetch")
         and mime.startswith("text/html")
@@ -66,6 +79,26 @@ def _looks_like_fetch(exchange: Exchange) -> bool:
     return "json" in exchange.request_headers.get("accept", "")
 
 
+# Hosts that only receive analytics, error reports or session replays. Kept conservative:
+# words like "stats" or "events" are real APIs too often (stats.nba.com).
+_TELEMETRY_LABEL = re.compile(r"^(collector|telemetry|analytics|rum|beacons?|pixel)(-[a-z0-9]+)?$")
+_TELEMETRY_DOMAINS = (
+    "google-analytics.com", "googletagmanager.com", "doubleclick.net", "googlesyndication.com",
+    "segment.io", "segment.com", "mixpanel.com", "amplitude.com", "hotjar.com", "hotjar.io",
+    "sentry.io", "datadoghq.com", "datadoghq.eu", "clarity.ms", "facebook.net", "nr-data.net",
+    "newrelic.com", "posthog.com", "fullstory.com", "heapanalytics.com", "bugsnag.com",
+    "logrocket.io", "cloudflareinsights.com", "plausible.io", "appsflyer.com", "adjust.com",
+)  # fmt: skip
+
+
+def is_telemetry_host(host: str) -> bool:
+    host = host.lower()
+    if any(host == d or host.endswith("." + d) for d in _TELEMETRY_DOMAINS):
+        return True
+    labels = host.split(".")
+    return len(labels) > 2 and _TELEMETRY_LABEL.match(labels[0]) is not None
+
+
 def host_matches(host: str, patterns: Iterable[str]) -> bool:
     """``patterns`` accept shell wildcards: ``*.example.com``."""
     return any(fnmatchcase(host, pattern.lower()) for pattern in patterns)
@@ -73,6 +106,10 @@ def host_matches(host: str, patterns: Iterable[str]) -> bool:
 
 def select(exchanges: Iterable[Exchange], hosts: Sequence[str] = ()) -> list[Exchange]:
     return [e for e in exchanges if is_api_call(e) and (not hosts or host_matches(e.host, hosts))]
+
+
+def _domain(host: str) -> str:
+    return ".".join(host.split(".")[-2:])
 
 
 def _first_segment(path: str) -> str:
@@ -95,7 +132,9 @@ def _under_api_roots(exchanges: Sequence[Exchange], api: Sequence[Exchange]) -> 
             or not _first_segment(e.path)
         ):
             continue
-        if e.method not in API_METHODS or e.path.lower().endswith(STATIC_EXTENSIONS):
+        if e.protocol == "ws" or e.method not in API_METHODS:
+            continue
+        if e.path.lower().endswith(STATIC_EXTENSIONS):
             continue
         if e.resource_type == "document" or (
             200 <= e.status < 300 and (e.response_mime or "").startswith("text/html")
@@ -125,6 +164,11 @@ def choose(
     """
     api = select(exchanges)
     api += _under_api_roots(exchanges, api)
+    if not hosts:
+        # Analytics beacons look like API calls when the capture has no resource types
+        # (Firefox, Charles, mitmproxy exports). Name such a host with --host to keep it.
+        product = [e for e in api if not is_telemetry_host(e.host)]
+        api = product or api
     per_host = Counter(e.host for e in api)
     ranked = [host for host, _ in per_host.most_common()]
     if hosts:
@@ -133,6 +177,11 @@ def choose(
         kept = ranked
     else:
         kept = ranked[:1]
+    if kept and not hosts and not all_hosts:
+        # Sockets usually live on a sibling (ws.shop.com next to api.shop.com): keep them.
+        domain = _domain(kept[0])
+        siblings = {e.host for e in api if e.protocol == "ws" and _domain(e.host) == domain}
+        kept += [h for h in ranked if h in siblings and h not in kept]
     kept_set = set(kept)
     return Selection(
         exchanges=[e for e in api if e.host in kept_set],

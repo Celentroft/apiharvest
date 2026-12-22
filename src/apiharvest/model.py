@@ -10,11 +10,13 @@ from typing import cast
 from apiharvest.infer.auth import AuthScheme, analyze
 from apiharvest.infer.paging import NESTED_CONTAINERS, Pagination, detect
 from apiharvest.infer.paths import DEFAULT_THRESHOLD, KeyInfo, PathTemplater
+from apiharvest.infer.protocols import expand
 from apiharvest.infer.schema import Shape, coerce_scalar
 from apiharvest.ingest.har import Exchange
 from apiharvest.patterns import id_kind
 
-METHOD_ORDER = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "TRACE")
+METHOD_ORDER = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "TRACE", "WS")
+EVENT_STREAM = "text/event-stream"
 
 
 def pick(counter: Counter[str]) -> str | None:
@@ -54,10 +56,20 @@ class Operation:
     body_mimes: Counter[str] = field(default_factory=Counter[str])
     body_calls: int = 0
     responses: dict[int, Response] = field(default_factory=dict[int, Response])
+    protocol: str = "http"  # "http", "ws", "graphql" or "jsonrpc"
+    name: str | None = None  # GraphQL operation or JSON-RPC method
+    sent: int = 0  # WebSocket frames
+    received: int = 0
+    events: int = 0  # server-sent events
 
     @property
     def key(self) -> str:
         return f"{self.method} {self.template}"
+
+    @property
+    def route(self) -> str:
+        """The URL path: the template without the GraphQL / JSON-RPC operation suffix."""
+        return self.template.split("#", 1)[0]
 
     @property
     def body_mime(self) -> str | None:
@@ -91,6 +103,9 @@ class Operation:
         self.origins[exchange.origin] += 1
         for name, raw in params:
             self.path_params.setdefault(name, Shape()).add(coerce_scalar(raw))
+        if exchange.protocol != "http":
+            self.protocol = exchange.protocol
+            self.name = exchange.operation
 
         auth = analyze(exchange)
         for scheme in {s.id: s for s in auth.schemes}.values():
@@ -106,6 +121,10 @@ class Operation:
             self.query_presence[name] += 1
             if n > 1:
                 self.query_repeated.add(name)
+
+        if self.protocol == "ws":
+            self._add_messages(exchange)
+            return auth.schemes
 
         if exchange.request_body is not None:
             self.body_calls += 1
@@ -123,14 +142,40 @@ class Operation:
         )
         response.location = response.location or "location" in exchange.response_headers
         if exchange.response_body is not None:
-            response.mimes[exchange.response_mime or "application/json"] += 1
+            mime = exchange.response_mime or "application/json"
+            response.mimes[mime] += 1
             if response.body is None:
                 response.body = Shape()
-            response.body.add(exchange.response_body.value)
+            value = exchange.response_body.value
+            if mime == EVENT_STREAM and isinstance(value, list):
+                for event in cast(list[object], value):  # the schema describes one event
+                    response.body.add(event)
+                    self.events += 1
+            else:
+                response.body.add(value)
         elif _is_payload(exchange):
             response.mimes[exchange.response_mime or "application/octet-stream"] += 1
             response.binary = True
         return auth.schemes
+
+    def _add_messages(self, exchange: Exchange) -> None:
+        """A WebSocket connection: the body is what the client sends, the 101 what it gets."""
+        response = self.responses.setdefault(101, Response())
+        response.count += 1
+        for message in exchange.messages or ():
+            if message.sent:
+                self.sent += 1
+                if self.body is None:
+                    self.body = Shape()
+                    self.body_mimes["application/json"] += 1
+                    self.body_calls = self.calls
+                self.body.add(message.value)
+            else:
+                self.received += 1
+                if response.body is None:
+                    response.body = Shape()
+                    response.mimes["application/json"] += 1
+                response.body.add(message.value)
 
 
 @dataclass(slots=True)
@@ -159,6 +204,8 @@ def build_model(
     templates: Iterable[str] = (),
 ) -> ApiModel:
     """Template paths per host (so two hosts never mix), then fold calls into operations."""
+    calls = len(exchanges)
+    exchanges = expand(exchanges)
     template_list = list(templates)
     by_host: dict[str, list[Exchange]] = {}
     for exchange in exchanges:
@@ -182,10 +229,14 @@ def build_model(
             unmatched += 1
             continue
         servers[exchange.origin] += 1
-        key = (exchange.method, resolved.template)
+        method = "WS" if exchange.protocol == "ws" else exchange.method
+        template = resolved.template
+        if exchange.operation is not None:  # fragments are never sent: the URL stays right
+            template = f"{template}#{exchange.operation}"
+        key = (method, template)
         operation = operations.get(key)
         if operation is None:
-            operation = operations[key] = Operation(exchange.method, resolved.template)
+            operation = operations[key] = Operation(method, template)
         for scheme in operation.add(exchange, resolved.params):
             schemes.setdefault(scheme.id, scheme)
 
@@ -193,7 +244,7 @@ def build_model(
     return ApiModel(
         servers=[origin for origin, _ in servers.most_common()],
         operations=ordered,
-        requests=len(exchanges),
+        requests=calls,
         auth=dict(sorted(schemes.items())),
         unmatched=unmatched,
     )

@@ -29,13 +29,14 @@ class CaptureInfo:
 
 def build_report(model: ApiModel, document: Json, capture: CaptureInfo) -> Json:
     paths = cast(dict[str, dict[str, Json]], document["paths"])
+    sockets = cast(dict[str, dict[str, Json]], document.get("x-websockets", {}))
     components = cast(Json, document.get("components", {}))
     schemas = cast(dict[str, Json], components.get("schemas", {}))
     info = cast(Json, document["info"])
 
     endpoints: list[Json] = []
     for op in model.operations:
-        spec = paths[op.template][op.method.lower()]
+        spec = (sockets if op.protocol == "ws" else paths)[op.template][op.method.lower()]
         parameters = [
             {
                 "name": p["name"],
@@ -83,6 +84,11 @@ def build_report(model: ApiModel, document: Json, capture: CaptureInfo) -> Json:
             "responses": responses,
             "security": sorted(op.auth),
             "pagination": op.pagination.as_dict() if op.pagination else None,
+            "protocol": op.protocol,
+            "name": op.name,
+            "route": op.route,
+            "messages": {"sent": op.sent, "received": op.received} if op.protocol == "ws" else None,
+            "events": op.events,
         })  # fmt: skip
 
     return {
@@ -243,11 +249,15 @@ def _returns(e: Json) -> str:
 def returns_label(responses: list[Json]) -> str:
     """Short return type of an endpoint: first 2xx body, else a redirect marker."""
     for r in responses:
-        if 200 <= cast(int, r["status"]) < 300 and "schema" in r:
+        status = cast(int, r["status"])
+        if (200 <= status < 300 or status == 101) and "schema" in r:
             mime = str(r.get("mime", ""))
-            if mime and "json" not in mime:
+            schema = cast(Json, r["schema"])
+            if mime == "text/event-stream":
+                return f"stream of {short_type(schema)}"
+            if mime and "json" not in mime and schema.get("type") == "string":
                 return mime  # text/html fragment, image, file...
-            return short_type(cast(Json, r["schema"]))
+            return short_type(schema)
     if any(r.get("redirect") for r in responses):
         return "redirect"
     return "—"

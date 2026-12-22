@@ -1,0 +1,160 @@
+Screen {
+    background: $background;
+    color: $foreground;
+}
+
+#bar {
+    height: 3;
+    padding: 1 1 0 1;
+    background: $background;
+}
+
+#brand {
+    width: 1fr;
+}
+
+#stats {
+    width: auto;
+}
+
+#main {
+    height: 1fr;
+    padding: 0 1;
+}
+
+#side {
+    width: 42%;
+    min-width: 34;
+    max-width: 64;
+    background: $surface;
+    border: round $panel-lighten-2;
+    border-title-color: $primary;
+    border-title-style: bold;
+    border-subtitle-color: $text-muted;
+}
+
+#side:focus-within {
+    border: round $primary;
+}
+
+#search {
+    height: 1;
+    border: none;
+    padding: 0 1;
+    margin: 0 0 1 0;
+    background: $panel;
+}
+
+#endpoints {
+    height: 1fr;
+    border: none;
+    padding: 0;
+    background: $surface;
+    scrollbar-size-vertical: 1;
+}
+
+#endpoints:focus {
+    background: $surface;
+    background-tint: transparent;
+}
+
+#endpoints > .option-list--option-highlighted {
+    background: $primary 20%;
+    color: $foreground;
+    text-style: none;
+}
+
+#endpoints:focus > .option-list--option-highlighted {
+    background: $primary 28%;
+    color: $foreground;
+    text-style: none;
+}
+
+#endpoints > .option-list--option-disabled {
+    color: $text-muted;
+}
+
+#detail {
+    width: 1fr;
+    margin-left: 1;
+    border: round $panel-lighten-2;
+}
+
+#detail:focus-within {
+    border: round $primary;
+}
+
+#head {
+    height: auto;
+    padding: 0 2 1 2;
+}
+
+#tabs {
+    height: 1fr;
+}
+
+TabPane {
+    padding: 1 0 0 0;
+}
+
+Tree {
+    padding: 0 2;
+    background: transparent;
+    height: 1fr;
+    scrollbar-size-vertical: 1;
+}
+
+Tree:focus {
+    background-tint: transparent;
+}
+
+Tree > .tree--guides {
+    color: $panel-lighten-3;
+}
+
+Tree > .tree--guides-selected {
+    color: $primary;
+}
+
+Tree > .tree--cursor,
+Tree:focus > .tree--cursor {
+    background: $panel;
+    color: $foreground;
+    text-style: none;
+}
+
+#response-tree {
+    height: auto;
+}
+
+#example {
+    height: auto;
+    padding: 1 2;
+}
+
+#splash-screen {
+    background: $background;
+    align: center middle;
+}
+
+#splash {
+    width: 100%;
+    height: auto;
+}
+
+#request-info {
+    height: auto;
+    padding: 0 0 1 0;
+}
+
+#body-tree {
+    height: auto;
+}
+
+VerticalScroll {
+    scrollbar-size-vertical: 1;
+}
+
+Footer {
+    background: $background;
+}

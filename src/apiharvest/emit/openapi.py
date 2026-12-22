@@ -51,9 +51,16 @@ def to_openapi(
         rendered[operation.key] = _operation(
             operation, options, used_ids, registry, operation.template in collections
         )
+    sockets: dict[str, dict[str, object]] = {}  # OpenAPI has no WebSocket: an extension
     for operation in model.operations:
+        tags[_tag(operation)] = None
+        if operation.protocol == "ws":
+            sockets[operation.template] = {
+                "ws": rendered[operation.key],
+                "servers": [{"url": origin} for origin in operation.origins],
+            }
+            continue
         item = paths.setdefault(operation.template, {})
-        tags[tag_for(operation.template)] = None
         item[operation.method.lower()] = rendered[operation.key]
         if multi_host:
             servers = cast(list[dict[str, str]], item.setdefault("servers", []))
@@ -72,10 +79,12 @@ def to_openapi(
                 "requests. Review before relying on it: only observed behaviour is described."
             ),
         },
-        "servers": [{"url": url} for url in model.servers],
+        "servers": [{"url": url} for url in model.servers if not url.startswith("ws")],
         "tags": [{"name": t} for t in tags],
         "paths": paths,
     }
+    if sockets:
+        document["x-websockets"] = sockets
     component_section: dict[str, object] = {}
     if registry.schemas:
         component_section["schemas"] = registry.schemas
@@ -86,6 +95,14 @@ def to_openapi(
     if component_section:
         document["components"] = component_section
     return document
+
+
+def _tag(op: Operation) -> str:
+    if op.protocol == "ws":
+        return "websocket"
+    if op.protocol in ("graphql", "jsonrpc"):
+        return op.protocol
+    return tag_for(op.route)
 
 
 def _naming_priority(op: Operation) -> int:
@@ -219,8 +236,11 @@ class Components:
     def _register(self, schema: Schema, name: str, fallback: str | None = None) -> str:
         canonical = json.dumps(_canonical(schema), sort_keys=True)
         existing = self._names.get(canonical)
-        if existing is not None:
+        # One-field shapes ({"ok": true}) coincide by chance: sharing a name would mislead.
+        if existing is not None and len(cast(dict[str, object], schema.get("properties", {}))) != 1:
             return existing
+        if name in self.schemas and self.schemas[name] == schema:
+            return name
         if name in self.schemas and fallback and fallback not in self.schemas:
             name = fallback  # GetMarketResponse reads better than Market2
         candidate, n = name, 2
@@ -271,7 +291,12 @@ def _operation(
     returns_array = (
         success is not None and success.body is not None and success.body.types["array"] > 0
     )
-    base_id = operation_id(op.method, op.template, returns_array or collection)
+    if op.name is not None:
+        base_id = snake(re.sub(r"\W+", "_", op.name)) or "operation"
+    elif op.protocol == "ws":
+        base_id = "_".join(["connect", *(_words(op.route) or ["socket"])])
+    else:
+        base_id = operation_id(op.method, op.route, returns_array or collection)
     op_id, n = base_id, 2
     while op_id in used_ids:
         op_id, n = f"{base_id}_{n}", n + 1
@@ -279,16 +304,25 @@ def _operation(
 
     result: dict[str, object] = {
         "operationId": op_id,
-        "summary": summary_for(op_id),
-        "tags": [tag_for(op.template)],
+        "summary": op.name or summary_for(op_id),
+        "tags": [_tag(op)],
     }
+    if op.name is not None:
+        result[f"x-{op.protocol}-operation"] = op.name
+    if op.protocol == "ws":
+        result["x-messages"] = {"sent": op.sent, "received": op.received}
+    elif op.events:
+        result["x-events"] = op.events
     parameters = _parameters(op, options)
     if parameters:
         result["parameters"] = parameters
     # Responses first: a PUT body identical to the resource is then named after it.
     responses = _responses(op, options, registry, pascal(op_id) + "Response")
     if op.body is not None:
-        schema = registry.hoist(op.body.to_schema(options), pascal(op_id) + "Request")
+        name = pascal(op_id) + "Request"
+        if op.protocol == "ws":
+            name = resource_name(op.route) + "ClientMessage"
+        schema = registry.hoist(op.body.to_schema(options), name)
         result["requestBody"] = {
             "required": op.body_calls == op.calls,
             "content": {op.body_mime or "application/json": {"schema": schema}},
@@ -338,7 +372,12 @@ def _responses(
     op: Operation, options: InferOptions, registry: Components, fallback: str
 ) -> dict[str, object]:
     responses: dict[str, object] = {}
-    resource = resource_name(op.template)
+    if op.name is not None:  # GraphQL / JSON-RPC: the operation names the data, not the URL
+        resource = pascal(snake(re.sub(r"\W+", "_", op.name)))
+    else:
+        resource = resource_name(op.route)
+    if op.protocol == "ws":
+        resource += "ServerMessage"
     for status in sorted(op.responses):
         response = op.responses[status]
         entry: dict[str, object] = {"description": _phrase(status)}

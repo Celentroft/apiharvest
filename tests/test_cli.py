@@ -177,3 +177,22 @@ def test_inspect_shows_banner_and_next_steps(capture: Path) -> None:
     result = invoke("inspect", str(capture))
     assert "reverse-engineer web APIs from browser captures" in result.stdout
     assert "apiharvest spec capture.har -o openapi.yaml" in result.stdout
+
+
+def test_explore_needs_an_interactive_terminal() -> None:
+    result = invoke("explore", "examples/jsonplaceholder.har")
+    assert result.exit_code == 1
+    assert "interactive terminal" in result.output + result.stderr
+
+
+def test_explore_opens_the_explorer(monkeypatch: pytest.MonkeyPatch) -> None:
+    opened: list[tuple[int, bool]] = []
+
+    def fake(report: dict[str, list[object]], document: object, *, animate: bool) -> None:
+        opened.append((len(report["endpoints"]), animate))
+
+    monkeypatch.setattr("apiharvest.cli._interactive", lambda: True)
+    monkeypatch.setattr("apiharvest.explorer.explore", fake)
+    result = invoke("explore", "examples/jsonplaceholder.har", "--no-animate")
+    assert result.exit_code == 0, result.output
+    assert opened == [(13, False)]

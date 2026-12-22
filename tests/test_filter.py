@@ -1,4 +1,6 @@
-from apiharvest.ingest.filter import choose, select
+import pytest
+
+from apiharvest.ingest.filter import choose, is_telemetry_host, select
 from apiharvest.ingest.har import parse_har
 from tests.conftest import entry, har
 
@@ -68,3 +70,29 @@ def test_beacons_speculation_rules_and_html_fragments() -> None:
                      response_mime="text/html"), "document"),
     )).exchanges  # fmt: skip
     assert [e.path for e in select(exchanges)] == ["/pull/1/partials/links"]
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("collector.github.com", True),
+        ("www.google-analytics.com", True),
+        ("o123.ingest.sentry.io", True),
+        ("rum-eu.example.com", True),
+        ("api.github.com", False),
+        ("stats.nba.com", False),
+        ("events.example.com", False),
+        ("analytics.com", False),
+    ],
+)
+def test_telemetry_hosts(host: str, expected: bool) -> None:
+    assert is_telemetry_host(host) is expected
+
+
+def test_beacons_without_resource_types_do_not_win_the_main_host() -> None:
+    beacons = [entry("POST", "https://collector.shop.test/c", status=204, request={"e": i})
+               for i in range(5)]  # fmt: skip
+    api = [entry("GET", f"https://api.shop.test/items/{i}", response={"id": i}) for i in range(2)]
+    exchanges = parse_har(har(*beacons, *api)).exchanges
+    assert choose(exchanges).hosts == ["api.shop.test"]
+    assert choose(exchanges, ["collector.shop.test"]).hosts == ["collector.shop.test"]

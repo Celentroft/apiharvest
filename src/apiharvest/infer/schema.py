@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from typing import cast
 
 from apiharvest.naming import snake
-from apiharvest.patterns import id_kind, string_format
+from apiharvest.patterns import data_keys, id_kind, string_format
 
 MAX_TRACKED_STRINGS = 64
 MAX_VARIANTS = 16
@@ -192,26 +192,11 @@ class Shape:
         return {"type": kind}
 
     def _object_schema(self, options: InferOptions) -> Schema:
-        keys = list(self.properties)
-        if keys and all(id_kind(k) is not None for k in keys):
-            # Keys are identifiers, emails or tokens ({"1042": {...}}): a map, not a record.
-            # Emitting them as property names would leak captured values.
-            values = Shape()
-            for shape in self.properties.values():
-                values.merge(shape)
-            return {"type": "object", "additionalProperties": values.to_schema(options)}
-        union = self._tagged_union(options)
-        if union is not None:
-            return union
-        schema: Schema = {"type": "object"}
-        if keys:
-            schema["properties"] = {
-                k: s.to_schema(options, name=k) for k, s in self.properties.items()
-            }
-            required = [k for k, s in self.properties.items() if s.count == self.objects]
-            if required:
-                schema["required"] = required
-        return schema
+        if not data_keys(list(self.properties)):
+            union = self._tagged_union(options)
+            if union is not None:
+                return union
+        return self.plain_object_schema(options)
 
     def _tagged_union(self, options: InferOptions) -> Schema | None:
         """``oneOf`` + ``discriminator`` when a tag field splits objects into distinct shapes."""
@@ -233,13 +218,23 @@ class Shape:
         return None
 
     def plain_object_schema(self, options: InferOptions) -> Schema:
-        schema: Schema = {
-            "type": "object",
-            "properties": {k: s.to_schema(options, name=k) for k, s in self.properties.items()},
-        }
-        required = [k for k, s in self.properties.items() if s.count == self.objects]
-        if required:
-            schema["required"] = required
+        keys = list(self.properties)
+        # Keys that hold data ({"1042": {...}}, {"assets/img": ...}) never become property
+        # names: that would leak captured values. They are described as a map instead.
+        dynamic = data_keys(keys)
+        fixed = [k for k in keys if k not in dynamic]
+        schema: Schema = {"type": "object"}
+        if fixed:
+            schema["properties"] = {k: self.properties[k].to_schema(options, name=k) for k in fixed}
+            required = [k for k in fixed if self.properties[k].count == self.objects]
+            if required:
+                schema["required"] = required
+        if dynamic:
+            values = Shape()
+            for key in keys:
+                if key in dynamic:
+                    values.merge(self.properties[key])
+            schema["additionalProperties"] = values.to_schema(options)
         return schema
 
     def _is_enum(self, options: InferOptions, name: str | None) -> bool:

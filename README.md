@@ -3,7 +3,7 @@
 [![CI](https://github.com/Celentroft/apiharvest/actions/workflows/ci.yml/badge.svg)](https://github.com/Celentroft/apiharvest/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/apiharvest)](https://pypi.org/project/apiharvest/)
 [![Python](https://img.shields.io/pypi/pyversions/apiharvest)](https://pypi.org/project/apiharvest/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/Celentroft/apiharvest/blob/main/LICENSE)
 
 **Reverse-engineer any web API from your browser's network tab.**
 Export a HAR from DevTools and get the routes, typed schemas, auth and pagination, as an
@@ -11,9 +11,10 @@ OpenAPI 3.1 spec or a readable report. Typed Python SDKs are next.
 
 <!-- Demo video (motion design) goes here. -->
 
-![apiharvest inspect on the bundled JSONPlaceholder capture](https://raw.githubusercontent.com/Celentroft/apiharvest/main/docs/inspect.svg)
+![apiharvest explore on the bundled JSONPlaceholder capture](https://raw.githubusercontent.com/Celentroft/apiharvest/main/docs/explore.svg)
 
 ```console
+$ apiharvest explore capture.har          # full-screen browser for the whole API
 $ apiharvest inspect capture.har          # colourful overview in the terminal
 $ apiharvest show capture.har "GET /users/{user_id}"   # schemas as trees
 $ apiharvest spec capture.har -o openapi.yaml
@@ -26,6 +27,21 @@ Reversing an undocumented API usually means hours in DevTools, copying URLs by h
 guessing which fields are optional. Then you end up with a throwaway script, no docs and no types.
 
 apiharvest reads what your browser already recorded and works it out.
+
+### What it understands
+
+| Traffic | What you get |
+|---|---|
+| REST / JSON | Templated routes, typed schemas |
+| **GraphQL** (POST, GET, batched, persisted) | One operation per `operationName` or root field |
+| **JSON-RPC** (single and batched) | One operation per method, answers matched by `id` |
+| **WebSocket** (incl. socket.io frames) | Client and server message schemas, under `x-websockets` |
+| **Server-sent events** | Schema of one event |
+| `multipart/form-data` | Field names and types, files as `binary` (contents never kept) |
+| Forms, NDJSON, JSONP, XML, `)]}'`-prefixed JSON | Decoded and typed like JSON |
+| protobuf, gRPC-web, MessagePack | The call is listed, the body is documented as binary |
+
+WebSocket messages need a capture that includes them (Chrome and Edge do).
 
 ### Routes
 
@@ -87,10 +103,29 @@ Python 3.12 or newer.
 
 | Command | What you get |
 |---|---|
+| `apiharvest explore capture.har` | Full-screen explorer (see below) |
 | `apiharvest inspect capture.har` | Summary panel, hosts, every endpoint with statuses, return types, auth and paging notes |
 | `apiharvest show capture.har users` | Details of matching endpoints: parameters, body and responses as schema trees |
 | `apiharvest spec capture.har -o openapi.yaml` | OpenAPI 3.1 (`.json` extension or `-f json` for JSON) |
 | `apiharvest report capture.har -f FORMAT` | `text`, `markdown`/`md`, `json`, or `ndjson` (one endpoint per line, for `jq`) |
+
+### The explorer
+
+`apiharvest explore capture.har` opens the whole API in your terminal: endpoints grouped on
+the left; on the right, the response tree with an example body, the request, ready-to-edit
+**Python (httpx) or curl code**, and the OpenAPI fragment.
+
+| Key | Action |
+|---|---|
+| `↑` `↓` or `j` `k` | Move between endpoints |
+| `/` | Search by method, path, type or auth (`Esc` leaves) |
+| `1` to `4` | Response, request, code, spec |
+| `l` | Switch between Python and curl |
+| `c` | Copy the code, spec or route (needs a terminal with clipboard support) |
+| `q` | Quit |
+
+Code and examples use placeholders built from types, with secrets read from environment
+variables. `--no-animate` skips the opening animation.
 
 Common options:
 
@@ -116,8 +151,8 @@ apiharvest inspect examples/jsonplaceholder.har
 ```
 
 Outputs are committed:
-[`examples/jsonplaceholder.openapi.yaml`](examples/jsonplaceholder.openapi.yaml) and
-[`examples/jsonplaceholder.md`](examples/jsonplaceholder.md).
+[`examples/jsonplaceholder.openapi.yaml`](https://github.com/Celentroft/apiharvest/blob/main/examples/jsonplaceholder.openapi.yaml) and
+[`examples/jsonplaceholder.md`](https://github.com/Celentroft/apiharvest/blob/main/examples/jsonplaceholder.md).
 
 ## Terminal look
 
@@ -142,7 +177,7 @@ so `spec` and `report` output can be piped safely.
 HAR ─► ingest (parse, decode, filter, pick host) ─► infer (route trie, schema merge, auth, paging)
                                                          │
                                                       ApiModel ─► OpenAPI 3.1 ─► report (text · md · json · ndjson)
-                                                         └──────► terminal UI (rich)
+                                                         └──────► terminal UI (rich, textual)
                                                          └──────► SDK (v0.2)
 ```
 
@@ -156,8 +191,9 @@ HAR ─► ingest (parse, decode, filter, pick host) ─► infer (route trie, s
 
 ## Privacy
 
-No example values, header values or bodies are ever written. Path segments and object keys
-that look like ids, emails or tokens are templated. The only observed strings that can
+No captured values, header values or bodies are ever written. Path segments and object keys
+that hold data (ids, emails, tokens, paths) are templated, and uploaded file names and
+contents are dropped. GraphQL operation names and JSON-RPC method names do appear. The only observed strings that can
 appear are enum values and union tags, and only when they look like vocabulary (letters,
 no digits, not id- or token-shaped). Use `--no-enums` to remove those too.
 
@@ -172,7 +208,8 @@ HAR files contain your cookies and tokens: never share or commit raw captures
 
 - [x] HAR to OpenAPI 3.1, reports, terminal UI, auth and pagination detection
 - [ ] `apiharvest sdk`: typed Python client (Pydantic models + httpx)
-- [ ] GraphQL: one operation per `operationName`, generated tests from captured responses
+- [x] GraphQL, JSON-RPC, WebSocket, event streams; full-screen explorer and code snippets
+- [ ] Generated tests from captured responses
 - [ ] `apiharvest drift`: compare a new capture against a spec, fail CI on breaking changes
 - [ ] Native mitmproxy flow files
 
@@ -186,7 +223,7 @@ uv run python scripts/record_example.py   # refresh the example capture
 uv run python scripts/screenshot.py       # refresh docs/*.svg
 ```
 
-Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Found a privacy issue
-(a captured value that reaches the output)? See [SECURITY.md](SECURITY.md).
+Contributions are welcome: see [CONTRIBUTING.md](https://github.com/Celentroft/apiharvest/blob/main/CONTRIBUTING.md). Found a privacy issue
+(a captured value that reaches the output)? See [SECURITY.md](https://github.com/Celentroft/apiharvest/blob/main/SECURITY.md).
 
 MIT licensed.

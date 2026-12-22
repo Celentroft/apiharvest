@@ -56,14 +56,52 @@ def id_kind(segment: str) -> str | None:
     return None
 
 
+_LONG_NUMBER = re.compile(r"\d{5,}")
+_DIGITS = re.compile(r"\d+")
+_KEY_SHAPE_MIN = 4  # keys sharing one digit pattern before they read as data
+
+
+def data_keys(keys: list[str]) -> set[str]:
+    """Object keys that are captured values rather than field names.
+
+    A field name never reaches the output when it holds data: an id or token (``"1042"``,
+    ``"item-1000000000001"``), a path or sentence (``"assets/img"``), a namespaced
+    id (``"packs:promo-22"``), or one of many keys that differ only by a number
+    (``"slot_1"`` ... ``"slot_12"``).
+    """
+    found = {k for k in keys if _is_data_key(k)}
+    shapes: dict[str, list[str]] = {}
+    for key in keys:
+        if _DIGITS.search(key):
+            shapes.setdefault(_DIGITS.sub("#", key), []).append(key)
+    for group in shapes.values():
+        if len(group) >= _KEY_SHAPE_MIN:
+            found.update(group)
+    return found
+
+
+def _is_data_key(key: str) -> bool:
+    if not key or id_kind(key) is not None:
+        return True
+    if any(c in key for c in "/\\ \t") or _LONG_NUMBER.search(key):
+        return True
+    return ":" in key and _DIGIT.search(key) is not None
+
+
 def _is_random_case(word: str) -> bool:
     """``aBcDeFgHiJkLmNoP`` (random) vs ``getUserProfileSettings`` (camelCase)."""
     changes = sum(a.isupper() != b.isupper() for a, b in pairwise(word))
     return changes >= len(word) / 3
 
 
+class FileData(str):
+    """Stands for an uploaded file in a multipart body: its content is never kept."""
+
+
 def string_format(value: str) -> str | None:
     """Return the JSON Schema ``format`` a string matches, if any."""
+    if isinstance(value, FileData):
+        return "binary"
     if _DATE_TIME.match(value):
         return "date-time"
     if _DATE.match(value):

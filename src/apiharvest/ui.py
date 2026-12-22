@@ -55,12 +55,21 @@ INFO = "#58a6ff"
 WARN = "#d29922"
 BAD = "#f85149"
 INK = "#0d1117"  # text on colored badges
+STRONG = "#f0f6fc"  # headline text on the explorer's dark background
 METHOD_COLORS = {
     "GET": GOOD,
     "POST": WARN,
     "PUT": INFO,
     "PATCH": "#a371f7",
     "DELETE": BAD,
+    "WS": "#39c5cf",
+}
+# Small labelled tags next to schema fields, like the ones in the launch video.
+BADGES = {
+    "format": (FORMAT, "#221c33"),
+    "enum": (LITERAL, "#2b2415"),
+    "union": (INFO, "#13233a"),
+    "optional": (ACCENT, "#2e1f12"),
 }
 _PARAM = re.compile(r"(\{[^}]+\})")
 _MAX_TREE_DEPTH = 6
@@ -171,18 +180,43 @@ _LOGO = (
     "█▀█ █▀▀ █ █▀█ █▀█ █▀▄ ▀▄▀ ██▄ ▄█  █ ",
 )
 TAGLINE = "reverse-engineer web APIs from browser captures"
+_PIXELS = {" ": (False, False), "▀": (True, False), "▄": (False, True), "█": (True, True)}
+BIG_LOGO_WIDTH = 2 * len(_LOGO[0])
+_SHINE = "#ffe8c2"
+_SHINE_WIDTH = 6
 
 
-def header() -> RenderableType:
+def big_logo(reveal: float = 1.0) -> list[Text]:
+    """The logo with every half-block pixel blown up to a full cell, four rows high.
+
+    ``reveal`` below 1 draws only the left part, with a bright leading edge (animation).
+    """
+    visible = round(BIG_LOGO_WIDTH * max(0.0, min(reveal, 1.0)))
+    rows: list[Text] = []
+    for line in _LOGO:
+        for half in (0, 1):
+            pixels = "".join("██" if _PIXELS[c][half] else "  " for c in line)
+            row = gradient(pixels[:visible])
+            if visible < BIG_LOGO_WIDTH:
+                row.stylize(f"bold {_SHINE}", max(0, visible - _SHINE_WIDTH), visible)
+                row.append(" " * (BIG_LOGO_WIDTH - visible))
+            rows.append(row)
+    return rows
+
+
+def header(width: int | None = None) -> RenderableType:
     if not g().logo:
         lines = [
             Text.assemble(("apiharvest", f"bold {ACCENT}"), (f"  v{__version__}", MUTED)),
             Text(TAGLINE, style=MUTED),
         ]
-    else:
+    elif width is not None and width < BIG_LOGO_WIDTH + 4:
         lines = [gradient(row) for row in _LOGO]
         lines[1].append(f"   v{__version__}", style=MUTED)
         lines.append(Text(TAGLINE, style=MUTED))
+    else:
+        lines = big_logo()
+        lines.append(Text.assemble((TAGLINE, MUTED), (f"   v{__version__}", FAINT)))
     return _pad(Group(*lines), (1, 0, 1, 2))
 
 
@@ -432,6 +466,7 @@ def _chips(endpoint: Json) -> Text:
 def next_steps(capture: str, first: str, tip: str | None) -> Group:
     name = f'"{capture}"' if " " in capture else capture
     commands = [
+        (f"apiharvest explore {name}", "browse everything, full screen"),
         (f'apiharvest show {name} "{first}"', "one endpoint in detail"),
         (f"apiharvest spec {name} -o openapi.yaml", "OpenAPI 3.1 spec"),
         (f"apiharvest report {name} -f md -o API.md", "readable report"),
@@ -544,57 +579,88 @@ def _label(title: str, extra: str = "") -> Text:
 
 
 def schema_tree(schema: object, schemas: Mapping[str, Json]) -> Tree:
-    tree = Tree(_node_label(None, schema, required=True), guide_style=BORDER)
+    tree = Tree(node_label(None, schema, required=True), guide_style=BORDER)
     _grow(tree, schema, schemas, depth=0, seen=frozenset())
     return tree
 
 
-def _node_label(name: str | None, schema: object, required: bool) -> Text:
+def node_label(name: str | None, schema: object, required: bool) -> Text:
+    """``name?: type [badges]``, one line of a schema tree."""
     text = Text()
     if name is not None:
         text.append(name, style="bold")
         if not required:
-            text.append("?", style=FAINT)
+            text.append("?", style=ACCENT)
         text.append(": ", style=FAINT)
-    text.append_text(type_text(short_type(schema)))
+    shown = short_type(schema)
+    text.append_text(type_text(shown))
+    for badge in _badges(schema, shown, required or name is None):
+        foreground, background = BADGES[badge]
+        text.append(" ")
+        text.append(f" {badge} ", style=f"{foreground} on {background}")
     return text
+
+
+def _badges(schema: object, shown: str, required: bool) -> list[str]:
+    s = cast(Json, schema) if isinstance(schema, dict) else {}
+    found: list[str] = []
+    if "format" in s and s.get("type") == "string":
+        found.append("format")
+    if "enum" in s:
+        found.append("enum")
+    elif " | " in shown:
+        found.append("union")
+    if not required:
+        found.append("optional")
+    return found
+
+
+def schema_children(
+    schema: object, schemas: Mapping[str, Json], seen: frozenset[str]
+) -> list[tuple[Text, object, frozenset[str]]]:
+    """The lines under a schema node: ``(label, sub-schema, refs already open)``."""
+    if not isinstance(schema, dict):
+        return []
+    s = cast(Json, schema)
+    name = ref_name(s)
+    if name is not None:
+        if name in seen or name not in schemas:
+            return []
+        return schema_children(schemas[name], schemas, seen | {name})
+    if s.get("type") == "array" or s.get("type") == ["array", "null"]:
+        return schema_children(s.get("items"), schemas, seen)
+    for combinator in ("oneOf", "anyOf"):
+        members = s.get(combinator)
+        if isinstance(members, list):
+            return [
+                (Text.assemble(("one of ", MUTED), type_text(short_type(m))), m, seen)
+                for m in cast(list[object], members)
+                if not _is_null(m)
+            ]
+    result: list[tuple[Text, object, frozenset[str]]] = []
+    extra = s.get("additionalProperties")
+    if isinstance(extra, dict):
+        extra_schema = cast(Json, extra)
+        result.append(
+            (node_label("[key: string]", extra_schema, required=True), extra_schema, seen)
+        )
+    properties = s.get("properties")
+    if isinstance(properties, dict):
+        required = set(cast(list[str], s.get("required", [])))
+        result += [
+            (node_label(key, sub, key in required), sub, seen)
+            for key, sub in cast(Json, properties).items()
+        ]
+    return result
 
 
 def _grow(
     tree: Tree, schema: object, schemas: Mapping[str, Json], depth: int, seen: frozenset[str]
 ) -> None:
-    if depth >= _MAX_TREE_DEPTH or not isinstance(schema, dict):
+    if depth >= _MAX_TREE_DEPTH:
         return
-    s = cast(Json, schema)
-    name = ref_name(s)
-    if name is not None:
-        if name in seen or name not in schemas:
-            return
-        _grow(tree, schemas[name], schemas, depth, seen | {name})
-        return
-    if s.get("type") == "array" or s.get("type") == ["array", "null"]:
-        _grow(tree, s.get("items"), schemas, depth, seen)
-        return
-    for combinator in ("oneOf", "anyOf"):
-        members = s.get(combinator)
-        if isinstance(members, list):
-            for member in cast(list[object], members):
-                if _is_null(member):
-                    continue
-                branch = tree.add(Text.assemble(("one of ", MUTED), type_text(short_type(member))))
-                _grow(branch, member, schemas, depth + 1, seen)
-            return
-    extra = s.get("additionalProperties")
-    if isinstance(extra, dict):
-        extra_schema = cast(Json, extra)
-        branch = tree.add(_node_label("[key: string]", extra_schema, required=True))
-        _grow(branch, extra_schema, schemas, depth + 1, seen)
-    properties = s.get("properties")
-    if isinstance(properties, dict):
-        required = set(cast(list[str], s.get("required", [])))
-        for key, sub in cast(Json, properties).items():
-            branch = tree.add(_node_label(key, sub, key in required))
-            _grow(branch, sub, schemas, depth + 1, seen)
+    for label, sub, opened in schema_children(schema, schemas, seen):
+        _grow(tree.add(label), sub, schemas, depth + 1, opened)
 
 
 def _is_null(schema: object) -> bool:

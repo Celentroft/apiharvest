@@ -6,6 +6,33 @@ All notable changes are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `apiharvest explore`: full-screen explorer with search, schema trees, example bodies,
+  Python and curl snippets, and the OpenAPI fragment of each endpoint.
+- GraphQL (one operation per name) and JSON-RPC (one operation per method).
+- WebSocket channels (`x-websockets`) and server-sent events.
+- `multipart/form-data`, NDJSON, JSONP, XML and `)]}'`-prefixed JSON bodies; protobuf, gRPC-web
+  and MessagePack calls are now listed.
+- Field badges (format, enum, union, optional) in schema trees.
+
+### Changed
+
+- Bigger logo, matching the launch video.
+- CI runs the tests on Linux, Windows and macOS.
+
+### Fixed
+
+- Privacy: object keys that hold data no longer become property names, even next to regular
+  fields. This covers ids inside keys (`item-1000000000001`), paths (`assets/img`),
+  namespaced ids (`packs:promo-22`) and many keys that differ only by a number. They are
+  described with `additionalProperties` instead.
+- Analytics and error-reporting hosts (`collector.*`, Sentry, Google Analytics, Segment…)
+  no longer count as API hosts when the capture has no resource types (Firefox, Charles or
+  mitmproxy exports). Name one with `--host` to keep it.
+- `inspect` on a missing file prints the error without the banner.
+- README links work on the PyPI page.
+
 ## [0.1.0] - 2026-12-22
 
 First public release.

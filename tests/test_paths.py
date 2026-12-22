@@ -1,7 +1,7 @@
 import pytest
 
 from apiharvest.infer.paths import PathTemplater
-from apiharvest.patterns import id_kind
+from apiharvest.patterns import data_keys, id_kind
 
 
 def templates(paths: list[str], **kwargs: object) -> dict[str, str]:
@@ -251,3 +251,19 @@ def test_prefix_template_needs_a_following_segment() -> None:
 def test_bad_prefix_templates(bad: str) -> None:
     with pytest.raises(ValueError, match="template"):
         PathTemplater([], templates=[bad])
+
+
+@pytest.mark.parametrize(
+    ("keys", "expected"),
+    [
+        (["id", "name"], set()),
+        (["1042", "name"], {"1042"}),
+        (["assets/img", "a b"], {"assets/img", "a b"}),
+        (["item-1000000000001"], {"item-1000000000001"}),
+        (["packs:promo-22", "og:title"], {"packs:promo-22"}),
+        ([f"slot_{i}" for i in range(4)], {f"slot_{i}" for i in range(4)}),
+        (["line1", "line2", "line3"], set()),
+    ],
+)
+def test_data_keys(keys: list[str], expected: set[str]) -> None:
+    assert data_keys(keys) == expected

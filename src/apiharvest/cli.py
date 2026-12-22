@@ -1,8 +1,9 @@
-"""Command line: ``inspect``, ``show``, ``spec`` and ``report``."""
+"""Command line: ``explore``, ``inspect``, ``show``, ``spec`` and ``report``."""
 
 from __future__ import annotations
 
 import io
+import os
 import re
 import sys
 from collections import Counter
@@ -102,15 +103,23 @@ class Analysis:
     selection: Selection
     model: ApiModel
 
-    def report(self, enums: bool = True, components: bool = True) -> dict[str, object]:
-        document = to_openapi(self.model, options=InferOptions(enums=enums), components=components)
+    def report(self, enums: bool = True) -> dict[str, object]:
+        return self.build(enums=enums)[1]
+
+    def build(self, enums: bool = True) -> tuple[dict[str, object], dict[str, object]]:
+        """The OpenAPI document and the report made from it."""
+        document = to_openapi(self.model, options=InferOptions(enums=enums))
         info = CaptureInfo(
             name=self.path.name,
             requests=len(self.capture.exchanges),
             skipped=self.capture.skipped,
             other_hosts=tuple(self.selection.others),
         )
-        return build_report(self.model, document, info)
+        return document, build_report(self.model, document, info)
+
+
+def _interactive() -> bool:
+    return out.is_terminal and sys.stdin.isatty()
 
 
 def _version(value: bool) -> None:
@@ -139,6 +148,35 @@ def main(
 
 
 @app.command()
+def explore(
+    capture: CaptureArg,
+    host: HostOpt = None,
+    all_hosts: AllHostsOpt = False,
+    template: TemplateOpt = None,
+    param_threshold: ThresholdOpt = DEFAULT_THRESHOLD,
+    enums: EnumsOpt = True,
+    animate: Annotated[
+        bool, typer.Option(help="Opening animation. Off with [cyan]NO_COLOR[/] too.")
+    ] = True,
+) -> None:
+    """Full-screen explorer: browse endpoints, schemas and ready-made client code."""
+    if not _interactive():
+        _fail("explore needs an interactive terminal. Use inspect, show or report instead.")
+    with _pipeline() as pipe:
+        analysis = _analyze(pipe, capture, host, all_hosts, template, param_threshold)
+        document, report = pipe.run(
+            "schemas",
+            "inferring schemas",
+            lambda: analysis.build(enums=enums),
+            lambda built: _describe(built[1]),
+        )
+    # Textual is slow to import: only this command pays for it.
+    from apiharvest.explorer import explore as run_explorer  # noqa: PLC0415
+
+    run_explorer(report, document, animate=animate and "NO_COLOR" not in os.environ)
+
+
+@app.command()
 def inspect(
     capture: CaptureArg,
     host: HostOpt = None,
@@ -149,8 +187,8 @@ def inspect(
     svg: SvgOpt = None,
 ) -> None:
     """Overview of a capture: hosts, endpoints, statuses, return types."""
-    if not state.quiet:
-        out.print(ui.header())
+    if not state.quiet and capture.is_file():
+        out.print(ui.header(out.width))
     with _pipeline() as pipe:
         analysis = _analyze(pipe, capture, host, all_hosts, template, param_threshold)
         report = pipe.run(

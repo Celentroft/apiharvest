@@ -1,0 +1,44 @@
+name: Bug report
+description: Wrong route, schema, filter or crash
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never attach a raw HAR file.** It holds your cookies and tokens.
+        Use fake values, or paste `apiharvest report -f json` output (it holds no captured values).
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `apiharvest --version`
+      placeholder: apiharvest 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command
+      placeholder: apiharvest inspect capture.har -t '/{owner}/{repo}/**'
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What you got
+      description: Output, traceback, or the wrong route or schema
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: For example, which URLs (with fake values) should map to which route
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: OS and Python
+      placeholder: Windows 11, Python 3.12

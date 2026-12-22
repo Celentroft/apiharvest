@@ -1,0 +1,454 @@
+openapi: 3.1.0
+info:
+  title: jsonplaceholder.typicode.com API
+  version: 1.0.0
+  description: 'Inferred by apiharvest 0.1.0 from 15 captured requests. Review before relying on it: only
+    observed behaviour is described.'
+servers:
+- url: https://jsonplaceholder.typicode.com
+tags:
+- name: albums
+- name: comments
+- name: posts
+- name: todos
+- name: users
+paths:
+  /albums/{album_id}/photos:
+    get:
+      operationId: list_album_photos
+      summary: List album photos
+      tags:
+      - albums
+      parameters:
+      - name: album_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      - name: _limit
+        in: query
+        required: true
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Photo'
+  /comments:
+    get:
+      operationId: list_comments
+      summary: List comments
+      tags:
+      - comments
+      parameters:
+      - name: postId
+        in: query
+        required: true
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Comment'
+  /posts:
+    get:
+      operationId: list_posts
+      summary: List posts
+      tags:
+      - posts
+      parameters:
+      - name: _limit
+        in: query
+        required: true
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Post'
+    post:
+      operationId: create_post
+      summary: Create post
+      tags:
+      - posts
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreatePostRequest'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Post'
+  /posts/{post_id}:
+    get:
+      operationId: get_post
+      summary: Get post
+      tags:
+      - posts
+      parameters:
+      - name: post_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Post'
+    put:
+      operationId: replace_post
+      summary: Replace post
+      tags:
+      - posts
+      parameters:
+      - name: post_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Post'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Post'
+    patch:
+      operationId: update_post
+      summary: Update post
+      tags:
+      - posts
+      parameters:
+      - name: post_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdatePostRequest'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Post'
+    delete:
+      operationId: delete_post
+      summary: Delete post
+      tags:
+      - posts
+      parameters:
+      - name: post_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+  /posts/{post_id}/comments:
+    get:
+      operationId: list_post_comments
+      summary: List post comments
+      tags:
+      - posts
+      parameters:
+      - name: post_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Comment'
+  /todos:
+    get:
+      operationId: list_todos
+      summary: List todos
+      tags:
+      - todos
+      parameters:
+      - name: userId
+        in: query
+        required: true
+        schema:
+          type: integer
+      - name: completed
+        in: query
+        required: true
+        schema:
+          type: boolean
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Todo'
+  /users:
+    get:
+      operationId: list_users
+      summary: List users
+      tags:
+      - users
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/User'
+  /users/{user_id}:
+    get:
+      operationId: get_user
+      summary: Get user
+      tags:
+      - users
+      parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+  /users/{user_id}/todos:
+    get:
+      operationId: list_user_todos
+      summary: List user todos
+      tags:
+      - users
+      parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Todo'
+components:
+  schemas:
+    Post:
+      type: object
+      properties:
+        userId:
+          type: integer
+        id:
+          type: integer
+        title:
+          type: string
+        body:
+          type: string
+      required:
+      - userId
+      - id
+      - title
+      - body
+    UserAddressGeo:
+      type: object
+      properties:
+        lat:
+          type: string
+        lng:
+          type: string
+      required:
+      - lat
+      - lng
+    UserAddress:
+      type: object
+      properties:
+        street:
+          type: string
+        suite:
+          type: string
+        city:
+          type: string
+        zipcode:
+          type: string
+        geo:
+          $ref: '#/components/schemas/UserAddressGeo'
+      required:
+      - street
+      - suite
+      - city
+      - zipcode
+      - geo
+    UserCompany:
+      type: object
+      properties:
+        name:
+          type: string
+        catchPhrase:
+          type: string
+        bs:
+          type: string
+      required:
+      - name
+      - catchPhrase
+      - bs
+    User:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        username:
+          type: string
+        email:
+          type: string
+          format: email
+        address:
+          $ref: '#/components/schemas/UserAddress'
+        phone:
+          type: string
+        website:
+          type: string
+        company:
+          $ref: '#/components/schemas/UserCompany'
+      required:
+      - id
+      - name
+      - username
+      - email
+      - address
+      - phone
+      - website
+      - company
+    Photo:
+      type: object
+      properties:
+        albumId:
+          type: integer
+        id:
+          type: integer
+        title:
+          type: string
+        url:
+          type: string
+          format: uri
+        thumbnailUrl:
+          type: string
+          format: uri
+      required:
+      - albumId
+      - id
+      - title
+      - url
+      - thumbnailUrl
+    Comment:
+      type: object
+      properties:
+        postId:
+          type: integer
+        id:
+          type: integer
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        body:
+          type: string
+      required:
+      - postId
+      - id
+      - name
+      - email
+      - body
+    Todo:
+      type: object
+      properties:
+        userId:
+          type: integer
+        id:
+          type: integer
+        title:
+          type: string
+        completed:
+          type: boolean
+      required:
+      - userId
+      - id
+      - title
+      - completed
+    CreatePostRequest:
+      type: object
+      properties:
+        title:
+          type: string
+        body:
+          type: string
+        userId:
+          type: integer
+      required:
+      - title
+      - body
+      - userId
+    UpdatePostRequest:
+      type: object
+      properties:
+        title:
+          type: string
+      required:
+      - title

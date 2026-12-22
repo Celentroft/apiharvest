@@ -1,0 +1,192 @@
+# apiharvest
+
+[![CI](https://github.com/Celentroft/apiharvest/actions/workflows/ci.yml/badge.svg)](https://github.com/Celentroft/apiharvest/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/apiharvest)](https://pypi.org/project/apiharvest/)
+[![Python](https://img.shields.io/pypi/pyversions/apiharvest)](https://pypi.org/project/apiharvest/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+**Reverse-engineer any web API from your browser's network tab.**
+Export a HAR from DevTools and get the routes, typed schemas, auth and pagination, as an
+OpenAPI 3.1 spec or a readable report. Typed Python SDKs are next.
+
+<!-- Demo video (motion design) goes here. -->
+
+![apiharvest inspect on the bundled JSONPlaceholder capture](https://raw.githubusercontent.com/Celentroft/apiharvest/main/docs/inspect.svg)
+
+```console
+$ apiharvest inspect capture.har          # colourful overview in the terminal
+$ apiharvest show capture.har "GET /users/{user_id}"   # schemas as trees
+$ apiharvest spec capture.har -o openapi.yaml
+$ apiharvest report capture.har -f md -o API.md
+```
+
+## Why
+
+Reversing an undocumented API usually means hours in DevTools, copying URLs by hand and
+guessing which fields are optional. Then you end up with a throwaway script, no docs and no types.
+
+apiharvest reads what your browser already recorded and works it out.
+
+### Routes
+
+- `/users/42/posts` and `/users/7/posts` become **`/users/{user_id}/posts`**. Integers, UUIDs,
+  hex/ObjectIds, `cus_…`-style ids, JWTs, emails and long tokens are detected.
+- **Value segments fold, even without ids.** With enough same-shape siblings,
+  `/repos/torvalds/linux` and `/repos/antirez/redis` become `/repos/{repo}/{param}`.
+  Collection names (`/posts/{id}`, `/users/{id}`) never fold together.
+- Words like `/users/me` survive next to `/users/{user_id}`. A leading `/1/` is read as an
+  API version, not an id.
+- Explicit routes when you know better: `-t '/repos/{owner}/{repo}'` (most specific wins).
+  A trailing `/**` makes a prefix rule: `-t '/{owner}/{repo}/**'` names the leading values and
+  templates the rest as usual. `inspect` suggests one when many routes share a literal prefix.
+
+### Schemas
+
+- Responses and request bodies are merged across every call, with optional vs required
+  fields, nullable values, `integer` / `number` / `int64`, and formats (`date-time`, `date`,
+  `time`, `uuid`, `email`, `uri`, `ipv4`, `ipv6`).
+- **Enums** like `status: "open" | "closed"` and **tagged unions** like
+  `oneOf` + `discriminator` on `type` / `kind` / `__typename`.
+- **ID-keyed maps** (`{"1042": {…}}`) become `additionalProperties`, not hundreds of fields.
+- Named, deduplicated **components**: `GET /users/{id}` gives `User`, nested objects give
+  `UserAddress`, and identical shapes share one schema.
+
+### Everything around the call
+
+- **Auth**: Bearer (with JWT detection), Basic, API keys in headers, query or cookies.
+  These become `securitySchemes`. Only names are kept, never values.
+- **Custom headers** the API expects (`x-client-version`, …), with browser and tracing
+  noise removed.
+- **Pagination**: page, offset, cursor, `Link: rel="next"`, or `next` / `has_more` in the
+  response (`x-pagination`).
+- **Noise filtering**: assets, CORS preflights, media streams, failed requests, beacons
+  (`sendBeacon` analytics) and speculation rules are dropped. HTML fragments loaded by scripts
+  and redirects under an API prefix are kept. A cached `304` that still holds its body counts
+  as `200`. The busiest API host is kept by default (`--host`, `--all-hosts`).
+
+## Install
+
+```console
+pipx install apiharvest     # or: uv tool install apiharvest
+```
+
+Or straight from GitHub:
+
+```console
+uv tool install git+https://github.com/Celentroft/apiharvest
+```
+
+Python 3.12 or newer.
+
+## Usage
+
+1. Open DevTools (F12) and go to **Network**. Tick **Preserve log**, then use the site normally.
+2. Click the **Export HAR** icon (the down arrow), or right-click a request and choose
+   **Save all as HAR**.
+3. Run:
+
+| Command | What you get |
+|---|---|
+| `apiharvest inspect capture.har` | Summary panel, hosts, every endpoint with statuses, return types, auth and paging notes |
+| `apiharvest show capture.har users` | Details of matching endpoints: parameters, body and responses as schema trees |
+| `apiharvest spec capture.har -o openapi.yaml` | OpenAPI 3.1 (`.json` extension or `-f json` for JSON) |
+| `apiharvest report capture.har -f FORMAT` | `text`, `markdown`/`md`, `json`, or `ndjson` (one endpoint per line, for `jq`) |
+
+Common options:
+
+| Option | What it does |
+|---|---|
+| `-H, --host` | Keep only these hosts (repeatable, wildcards: `*.example.com`). |
+| `-A, --all-hosts` | Keep every host. Each path gets its own `servers` entry. |
+| `-t, --template` | Force a route, e.g. `-t '/repos/{owner}/{repo}'`, or a prefix: `-t '/{owner}/{repo}/**'`. |
+| `--param-threshold N` | How many same-shape sibling words turn a segment into a parameter (default 8, `0` = never). |
+| `--no-enums` | No enums and no union tags: no observed string reaches the output. |
+| `--inline` (`spec`) | Inline schemas instead of `components`. |
+| `-o, --output` | Write to a file instead of stdout. |
+
+Any view can be saved as an image with `--svg view.svg`, sized to its content (handy for
+READMEs, issues and slides). `-q` keeps only the results: no banner, progress or notes.
+
+![apiharvest show on GET /users/{user_id}](https://raw.githubusercontent.com/Celentroft/apiharvest/main/docs/show.svg)
+
+Try it on the bundled capture of [JSONPlaceholder](https://jsonplaceholder.typicode.com):
+
+```console
+apiharvest inspect examples/jsonplaceholder.har
+```
+
+Outputs are committed:
+[`examples/jsonplaceholder.openapi.yaml`](examples/jsonplaceholder.openapi.yaml) and
+[`examples/jsonplaceholder.md`](examples/jsonplaceholder.md).
+
+## Terminal look
+
+apiharvest uses one fixed palette of hex colors, so it looks the same everywhere instead of
+borrowing your terminal theme's idea of "green" or "magenta". Progress and notes go to stderr,
+so `spec` and `report` output can be piped safely.
+
+- **Best**: Windows Terminal (the default on Windows 11), the VS Code terminal, iTerm2,
+  WezTerm, kitty, GNOME Terminal, Konsole. A font such as Cascadia Code, JetBrains Mono or
+  Fira Code shows every glyph.
+- **VS Code** shifts colors to raise contrast. For the exact palette, set
+  `"terminal.integrated.minimumContrastRatio": 1`.
+- **Classic `cmd.exe` / `powershell.exe` windows** are detected: apiharvest switches to
+  glyphs their fonts have (`√` instead of `✓`, square corners, a simpler spinner).
+- **macOS Terminal.app** shows 256 colors: close to the palette, slightly flatter.
+- `NO_COLOR=1` turns colors off and `FORCE_COLOR=1` forces them, for example in CI logs.
+  `APIHARVEST_GLYPHS=fancy|safe|ascii` picks a glyph set by hand.
+
+## How it works
+
+```
+HAR ─► ingest (parse, decode, filter, pick host) ─► infer (route trie, schema merge, auth, paging)
+                                                         │
+                                                      ApiModel ─► OpenAPI 3.1 ─► report (text · md · json · ndjson)
+                                                         └──────► terminal UI (rich)
+                                                         └──────► SDK (v0.2)
+```
+
+- **Routes**: per host, every path goes into a trie. Bottom-up, children that look like
+  identifiers fold into one parameter node and their subtrees merge. Plain words fold when
+  enough siblings share a structure, with names ignored. Parameter names come from the
+  preceding segment (`categories` gives `{category_id}`).
+- **Schemas**: a `Shape` accumulates every value seen at one position: types, key presence,
+  formats, bounded string counts, and sub-shapes per union tag. Shapes merge, so the result
+  doesn't depend on request order.
+
+## Privacy
+
+No example values, header values or bodies are ever written. Path segments and object keys
+that look like ids, emails or tokens are templated. The only observed strings that can
+appear are enum values and union tags, and only when they look like vocabulary (letters,
+no digits, not id- or token-shaped). Use `--no-enums` to remove those too.
+
+## Responsible use
+
+apiharvest only analyses traffic you captured yourself. It does not bypass authentication,
+rate limits or bot protection. Respect the terms of the services you study.
+HAR files contain your cookies and tokens: never share or commit raw captures
+(the bundled `.gitignore` ignores `*.har`).
+
+## Roadmap
+
+- [x] HAR to OpenAPI 3.1, reports, terminal UI, auth and pagination detection
+- [ ] `apiharvest sdk`: typed Python client (Pydantic models + httpx)
+- [ ] GraphQL: one operation per `operationName`, generated tests from captured responses
+- [ ] `apiharvest drift`: compare a new capture against a spec, fail CI on breaking changes
+- [ ] Native mitmproxy flow files
+
+## Development
+
+```console
+uv sync
+uv run pytest
+uv run ruff check && uv run ruff format --check && uv run pyright
+uv run python scripts/record_example.py   # refresh the example capture
+uv run python scripts/screenshot.py       # refresh docs/*.svg
+```
+
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Found a privacy issue
+(a captured value that reaches the output)? See [SECURITY.md](SECURITY.md).
+
+MIT licensed.

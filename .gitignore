@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Real captures often contain tokens and cookies. Keep them out of git.
+*.har
+!examples/*.har
+!tests/fixtures/*.har
+
+# Your own exports at the repo root (specs, reports from real captures).
+/openapi.*
+/rapport*
+/report*
+/captures/

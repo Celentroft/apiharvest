@@ -1,0 +1,441 @@
+"""Command line: ``inspect``, ``show``, ``spec`` and ``report``."""
+
+from __future__ import annotations
+
+import io
+import re
+import sys
+from collections import Counter
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Annotated, NoReturn, cast
+
+import typer
+from rich.console import Console, RenderableType
+
+from apiharvest import __version__, ui
+from apiharvest.emit.openapi import dump, to_openapi
+from apiharvest.emit.report import CaptureInfo, build_report, render
+from apiharvest.infer.paths import DEFAULT_THRESHOLD, split_path
+from apiharvest.infer.schema import InferOptions
+from apiharvest.ingest.filter import Selection, choose
+from apiharvest.ingest.har import Capture, HarError, load_har
+from apiharvest.model import ApiModel, build_model
+
+app = typer.Typer(
+    help="Reverse-engineer web APIs from browser captures (HAR): routes, schemas, auth, OpenAPI.",
+    no_args_is_help=True,
+    add_completion=False,
+    rich_markup_mode="rich",
+)
+out = Console(highlight=False)
+err = Console(stderr=True, highlight=False)
+
+
+class SpecFormat(StrEnum):
+    yaml = "yaml"
+    json = "json"
+
+
+class ReportFormat(StrEnum):
+    text = "text"
+    markdown = "markdown"
+    md = "md"
+    json = "json"
+    ndjson = "ndjson"
+
+
+CaptureArg = Annotated[
+    Path, typer.Argument(help="HAR file exported from DevTools, Charles, Proxyman or mitmproxy.")
+]
+HostOpt = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--host", "-H", help="Keep only these hosts. Wildcards: [cyan]'*.example.com'[/]."
+    ),
+]
+AllHostsOpt = Annotated[
+    bool, typer.Option("--all-hosts", "-A", help="Keep every host (default: the busiest API host).")
+]
+TemplateOpt = Annotated[
+    list[str] | None,
+    typer.Option(
+        "--template",
+        "-t",
+        help="Force a route ([cyan]'/repos/{owner}/{repo}'[/])"
+        " or a prefix ([cyan]'/{owner}/{repo}/**'[/]).",
+    ),
+]
+ThresholdOpt = Annotated[
+    int,
+    typer.Option(
+        "--param-threshold",
+        min=0,
+        help="Same-shape sibling words needed to turn a segment into a parameter. 0 = never.",
+    ),
+]
+EnumsOpt = Annotated[
+    bool,
+    typer.Option(help="Detect enums and tagged unions (vocabulary words only, never ids)."),
+]
+OutputOpt = Annotated[
+    Path | None, typer.Option("--output", "-o", help="Write here instead of stdout.")
+]
+SvgOpt = Annotated[
+    Path | None,
+    typer.Option("--svg", help="Also save this view as an SVG image (README, issues, slides)."),
+]
+
+
+class _State:
+    quiet = False
+
+
+state = _State()
+
+
+@dataclass(frozen=True, slots=True)
+class Analysis:
+    path: Path
+    capture: Capture
+    selection: Selection
+    model: ApiModel
+
+    def report(self, enums: bool = True, components: bool = True) -> dict[str, object]:
+        document = to_openapi(self.model, options=InferOptions(enums=enums), components=components)
+        info = CaptureInfo(
+            name=self.path.name,
+            requests=len(self.capture.exchanges),
+            skipped=self.capture.skipped,
+            other_hosts=tuple(self.selection.others),
+        )
+        return build_report(self.model, document, info)
+
+
+def _version(value: bool) -> None:
+    if value:
+        out.print(f"apiharvest {__version__}")
+        raise typer.Exit
+
+
+@app.callback()
+def main(
+    version: Annotated[
+        bool, typer.Option("--version", callback=_version, is_eager=True, help="Show version.")
+    ] = False,
+    quiet: Annotated[
+        bool, typer.Option("--quiet", "-q", help="Results only: no banner, progress or notes.")
+    ] = False,
+) -> None:
+    """Reverse-engineer web APIs from browser captures (HAR).
+
+    Colors follow [cyan]NO_COLOR[/] / [cyan]FORCE_COLOR[/]. Glyphs adapt to the terminal;
+    force a set with [cyan]APIHARVEST_GLYPHS=fancy|safe|ascii[/].
+    """
+    _force_utf8()
+    ui.configure(err)
+    state.quiet = quiet
+
+
+@app.command()
+def inspect(
+    capture: CaptureArg,
+    host: HostOpt = None,
+    all_hosts: AllHostsOpt = False,
+    template: TemplateOpt = None,
+    param_threshold: ThresholdOpt = DEFAULT_THRESHOLD,
+    enums: EnumsOpt = True,
+    svg: SvgOpt = None,
+) -> None:
+    """Overview of a capture: hosts, endpoints, statuses, return types."""
+    if not state.quiet:
+        out.print(ui.header())
+    with _pipeline() as pipe:
+        analysis = _analyze(pipe, capture, host, all_hosts, template, param_threshold)
+        report = pipe.run(
+            "schemas", "inferring schemas", lambda: analysis.report(enums=enums), _describe
+        )
+    _note_hosts(analysis)
+    total = Counter(e.host for e in analysis.capture.exchanges)
+    endpoints = cast(list[dict[str, object]], report["endpoints"])
+    tip = prefix_tip(analysis.model.paths) if not template else None
+
+    def view() -> list[RenderableType]:
+        return [
+            ui.summary_panel(report),
+            ui.hosts_block(total, analysis.selection.api_per_host, analysis.selection.hosts),
+            ui.endpoints_block(endpoints),
+            ui.next_steps(capture.name, analysis.model.operations[0].key, tip),
+        ]
+
+    for renderable in view():
+        out.print(renderable)
+    if svg is not None:
+        with ui.glyph_set(ui.FANCY):
+            frames = [ui.header(), pipe.renderable(), *view()]
+        _save_svg(frames, svg, f"apiharvest inspect {capture.name}")
+
+
+@app.command()
+def show(
+    capture: CaptureArg,
+    endpoint: Annotated[
+        str, typer.Argument(help="'GET /users/{user_id}', or any part of it: 'users', 'POST'.")
+    ],
+    host: HostOpt = None,
+    all_hosts: AllHostsOpt = False,
+    template: TemplateOpt = None,
+    param_threshold: ThresholdOpt = DEFAULT_THRESHOLD,
+    enums: EnumsOpt = True,
+    svg: SvgOpt = None,
+) -> None:
+    """Details of matching endpoints: parameters, body and response schemas as trees."""
+    with _pipeline() as pipe:
+        analysis = _analyze(pipe, capture, host, all_hosts, template, param_threshold)
+        matches = analysis.model.find(endpoint)
+        if not matches:
+            known = "\n".join(f"    {op.key}" for op in analysis.model.operations[:15])
+            _fail(f"no endpoint matches {endpoint!r}. Known endpoints:\n{known}")
+        report = pipe.run(
+            "schemas", "inferring schemas", lambda: analysis.report(enums=enums), _describe
+        )
+    _note_hosts(analysis)
+    endpoints = {
+        f"{e['method']} {e['path']}": e for e in cast(list[dict[str, object]], report["endpoints"])
+    }
+    schemas = cast(dict[str, dict[str, object]], report["schemas"])
+    resolved = {name: cast(dict[str, object], s["schema"]) for name, s in schemas.items()}
+
+    def view() -> list[RenderableType]:
+        panels = [ui.endpoint_detail(endpoints[op.key], resolved) for op in matches[:10]]
+        if len(matches) > 10:
+            panels.append(ui.hint(f"{len(matches) - 10} more match; narrow the query"))
+        return panels
+
+    out.print()
+    for renderable in view():
+        out.print(renderable)
+    if svg is not None:
+        with ui.glyph_set(ui.FANCY):
+            frames = [pipe.renderable(), *view()]
+        _save_svg(frames, svg, f"apiharvest show {capture.name}")
+
+
+@app.command()
+def spec(
+    capture: CaptureArg,
+    output: OutputOpt = None,
+    fmt: Annotated[
+        SpecFormat | None,
+        typer.Option("--format", "-f", help="Default: from the -o extension, else yaml."),
+    ] = None,
+    host: HostOpt = None,
+    all_hosts: AllHostsOpt = False,
+    template: TemplateOpt = None,
+    title: Annotated[str | None, typer.Option(help="API title in the spec.")] = None,
+    param_threshold: ThresholdOpt = DEFAULT_THRESHOLD,
+    enums: EnumsOpt = True,
+    inline: Annotated[bool, typer.Option(help="Inline schemas instead of components.")] = False,
+) -> None:
+    """Write an OpenAPI 3.1 spec (YAML or JSON)."""
+    with _pipeline() as pipe:
+        analysis = _analyze(pipe, capture, host, all_hosts, template, param_threshold)
+        document = pipe.run(
+            "spec",
+            "writing OpenAPI 3.1",
+            lambda: to_openapi(
+                analysis.model,
+                title=title,
+                options=InferOptions(enums=enums),
+                components=not inline,
+            ),
+            lambda d: f"{len(cast(dict[str, object], d['paths']))} paths, OpenAPI 3.1",
+        )
+    _note_hosts(analysis)
+    chosen = fmt or (
+        SpecFormat.json if output and output.suffix.lower() == ".json" else SpecFormat.yaml
+    )
+    _emit(dump(document, chosen.value), output)
+    model = analysis.model
+    components = cast(dict[str, dict[str, object]], document.get("components", {}))
+    if not state.quiet:
+        g = ui.g()
+        err.print(
+            ui.success(
+                f"{len(model.operations)} operations {g.sep} {len(model.paths)} paths {g.sep} "
+                f"{len(components.get('schemas', {}))} schemas {g.sep} "
+                f"from {model.requests} API calls" + (f"  {g.arrow} {output}" if output else "")
+            )
+        )
+
+
+@app.command()
+def report(
+    capture: CaptureArg,
+    fmt: Annotated[
+        ReportFormat, typer.Option("--format", "-f", help="Report format.")
+    ] = ReportFormat.text,
+    output: OutputOpt = None,
+    host: HostOpt = None,
+    all_hosts: AllHostsOpt = False,
+    template: TemplateOpt = None,
+    param_threshold: ThresholdOpt = DEFAULT_THRESHOLD,
+    enums: EnumsOpt = True,
+) -> None:
+    """Readable report: [cyan]text[/], [cyan]markdown[/], [cyan]json[/] or [cyan]ndjson[/].
+
+    ndjson writes one JSON object per line (summary, endpoints, schemas), ready for jq.
+    """
+    name = "markdown" if fmt is ReportFormat.md else fmt.value
+    with _pipeline() as pipe:
+        analysis = _analyze(pipe, capture, host, all_hosts, template, param_threshold)
+        text = pipe.run(
+            "report",
+            f"rendering {name}",
+            lambda: render(analysis.report(enums=enums), name),
+            lambda t: f"{name}, {len(t.encode('utf-8')) / 1024:,.1f} KB",
+        )
+    _note_hosts(analysis)
+    _emit(text, output)
+    if output and not state.quiet:
+        err.print(ui.success(f"{name} report {ui.g().arrow} {output}"))
+
+
+# -- helpers -------------------------------------------------------------------------------
+
+
+_NAMELESS_PREFIX = re.compile(r"^(api|rest|graphql|v\d+(\.\d+)*)$", re.IGNORECASE)
+
+
+def prefix_tip(paths: list[str], minimum: int = 3) -> str | None:
+    """Suggest a prefix template when many routes share two literal leading segments.
+
+    ``/acme/shop/pull/{id}``, ``/acme/shop/_sidebar``, ... from one owner/repo capture
+    cannot be templated from traffic alone: the user knows they are values.
+    """
+    groups: Counter[tuple[str, str]] = Counter()
+    for path in paths:
+        segments = split_path(path)
+        if len(segments) > 2 and not any("{" in s for s in segments[:2]):
+            groups[(segments[0], segments[1])] += 1
+    for (first, second), count in groups.most_common(1):
+        starting = [p for p in paths if split_path(p)[:1] == [first]]
+        if count >= minimum and count == len(starting) and not _NAMELESS_PREFIX.match(first):
+            return (
+                f"{count} routes start with /{first}/{second}. If those are values, "
+                f"template them: -t '/{{owner}}/{{repo}}/**'"
+            )
+    return None
+
+
+def _pipeline() -> ui.Pipeline:
+    return ui.Pipeline(err, live=err.is_terminal and not state.quiet)
+
+
+def _describe(report: dict[str, object]) -> str:
+    schemes = cast(list[dict[str, object]], report["auth"])
+    auth = ", ".join(str(s["label"]) for s in schemes) if schemes else "no auth"
+    return f"{len(cast(dict[str, object], report['schemas']))} schemas, {auth}"
+
+
+def _size(path: Path) -> str:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return "?"
+    return f"{size / 1024:,.0f} KB" if size < 1024**2 else f"{size / 1024**2:,.1f} MB"
+
+
+def _analyze(
+    pipe: ui.Pipeline,
+    capture: Path,
+    hosts: list[str] | None,
+    all_hosts: bool,
+    templates: list[str] | None,
+    threshold: int,
+) -> Analysis:
+    loaded = pipe.run(
+        "read",
+        f"reading {capture.name}",
+        lambda: _load(capture),
+        lambda c: f"{len(c.exchanges):,} requests, {_size(capture)}",
+    )
+    selection = pipe.run(
+        "filter",
+        "keeping API calls",
+        lambda: choose(loaded.exchanges, hosts or [], all_hosts),
+        lambda s: f"{len(s.exchanges):,} API calls on {', '.join(s.hosts) or 'no host'}",
+    )
+    if not selection.exchanges:
+        hint = " matching --host" if hosts else ""
+        _fail(
+            f"no API calls{hint} in {capture.name} ({len(loaded.exchanges)} requests).\n"
+            "apiharvest keeps fetch/XHR calls and requests with JSON or form bodies. "
+            "Was the site server-rendered, or DevTools opened after the page loaded?"
+        )
+    model = pipe.run(
+        "routes",
+        "templating routes",
+        lambda: _build(selection, threshold, templates),
+        lambda m: f"{len(m.operations)} endpoints on {len(m.paths)} paths",
+    )
+    return Analysis(capture, loaded, selection, model)
+
+
+def _build(selection: Selection, threshold: int, templates: list[str] | None) -> ApiModel:
+    try:
+        return build_model(selection.exchanges, threshold=threshold, templates=templates or [])
+    except ValueError as exc:
+        _fail(str(exc), code=2)
+
+
+def _note_hosts(analysis: Analysis) -> None:
+    others = analysis.selection.others
+    if others and not state.quiet:
+        listed = ", ".join(others[:4]) + (f" {ui.g().more}" if len(others) > 4 else "")
+        err.print(
+            ui.note(
+                f"modelling {', '.join(analysis.selection.hosts)}; API calls also seen on "
+                f"{listed}. Use --host or --all-hosts."
+            )
+        )
+
+
+def _save_svg(frames: list[RenderableType], path: Path, title: str) -> None:
+    try:
+        ui.save_svg(frames, path, title)
+    except OSError as exc:
+        _fail(f"cannot write {path}: {exc.strerror or exc}")
+    if not state.quiet:
+        err.print(ui.success(f"view saved {ui.g().arrow} {path}"))
+
+
+def _load(capture: Path) -> Capture:
+    try:
+        return load_har(capture)
+    except HarError as exc:
+        _fail(str(exc))
+
+
+def _fail(message: str, code: int = 1) -> NoReturn:
+    err.print(ui.error(message))
+    raise typer.Exit(code)
+
+
+def _force_utf8() -> None:
+    """Windows pipes default to a legacy code page: specs and symbols need UTF-8."""
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper) and stream.encoding.lower() not in (
+            "utf-8",
+            "utf8",
+        ):
+            stream.reconfigure(encoding="utf-8")
+
+
+def _emit(text: str, output: Path | None) -> None:
+    if output is not None:
+        output.write_text(text, encoding="utf-8")
+        return
+    sys.stdout.write(text)
+    sys.stdout.flush()

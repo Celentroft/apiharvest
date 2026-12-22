@@ -242,7 +242,7 @@ def test_coerce_scalar(raw: str, value: object) -> None:
     "value",
     [
         {"total": 3, "item-1000000000001": 1, "item-1000000000002": 2},
-        {"name": "x", "assets/screenshots": {"n": 1}, "src/app": {"n": 2}},
+        {"name": "x", "media/thumbnails": {"n": 1}, "src/app": {"n": 2}},
         {"ok": True, "packs:promo-22": 1},
         {"count": 1, **{f"slot_{i}": i for i in range(6)}},
     ],

@@ -24,7 +24,8 @@ from typer.testing import CliRunner
 from apiharvest.cli import app
 from tests.conftest import entry, write_har
 
-PASSWORD = "local-test-password"
+PASSWORD = secrets.token_urlsafe(12)  # the fake server's, new on every run
+EMAIL = "a@b.test"
 
 
 @dataclass
@@ -143,7 +144,7 @@ def record(state: Shop, base: str, path: Path) -> Path:
     ajax = {"X-Requested-With": "XMLHttpRequest", "Accept": "application/json"}
     with httpx.Client(base_url=base, event_hooks={"response": [keep]}) as browser:
         browser.get("/app")
-        login = browser.post("/api/login", json={"email": "a@b.test", "password": PASSWORD})
+        login = browser.post("/api/login", json={"email": EMAIL, "password": PASSWORD})
         ajax["Authorization"] = f"Bearer {login.json()['access_token']}"
         browser.get("/api/projects", headers=ajax)
         for project in (state.first_project, state.first_project + 1):
@@ -171,14 +172,14 @@ def test_generated_client_logs_in_and_follows_the_chains(
 ) -> None:
     state, base = shop
     har = record(state, base, tmp_path / "shop.har")
-    old_secrets = (state.csrf, state.token, PASSWORD, "a@b.test")
+    old_secrets = (state.csrf, state.token, EMAIL, PASSWORD)
     state.renew()  # the recorded token, CSRF token and ids are now all wrong
 
     source, client_module = generate(har)
 
     assert not [s for s in old_secrets if s in source], "captured values must not be written"
     with client_module["Client"](base) as client:
-        client.create_login(email="a@b.test", password=PASSWORD)  # keeps the token
+        client.create_login(email=EMAIL, password=PASSWORD)  # keeps the token
         assert client.get_project()["id"] == 40  # listed first, then asked for
         assert client.create_project_task(project_id=41, title="ship") == {
             "created": True,

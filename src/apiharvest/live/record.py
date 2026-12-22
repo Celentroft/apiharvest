@@ -340,8 +340,8 @@ class _Session:
             return
         if "id" in message:
             then = self.waiting.pop(cast(int, message["id"]), None)
-            if then and "result" in message:  # an error: the resource is gone, skip it
-                then(cast(Json, message["result"]))
+            if then:  # on an error (the resource is gone) the result is empty
+                then(cast(Json, message.get("result", {})))
             return
         self._event(
             str(message.get("sessionId", "")),
@@ -369,11 +369,24 @@ class _Session:
     def _attached(self, params: Json) -> None:
         session = str(params["sessionId"])
         kind = str(cast(Json, params["targetInfo"]).get("type"))
+        first = kind == "page" and not self.navigated
         if kind in ("page", "iframe") or kind.endswith("worker"):
+            # The first page must be listening before it loads: a navigation sent right behind
+            # ``enable`` can reach the new renderer first and lose the first requests.
+            then: Callable[[Json], None] | None = None
+            if first:
+                self.navigated = True
+
+                def navigate(_: Json) -> None:
+                    self.send("Page.navigate", {"url": self.url}, session)
+
+                then = navigate
+
             self.send(
                 "Network.enable",
                 {"maxTotalBufferSize": _BUFFER, "maxResourceBufferSize": _BUFFER // 2},
                 session,
+                then,
             )
         if kind in ("page", "iframe"):  # frames of other sites and workers are targets too
             self.send(
@@ -385,9 +398,6 @@ class _Session:
             self.send("Runtime.runIfWaitingForDebugger", session=session)
         if kind == "page":
             self.pages.add(session)
-            if not self.navigated:
-                self.navigated = True
-                self.send("Page.navigate", {"url": self.url}, session)
 
     def _event(self, session: str, method: str, params: Json) -> None:
         if method == "Target.attachedToTarget":
@@ -408,7 +418,8 @@ class _Session:
         hop = self.traffic.hops[-1]
 
         def keep(result: Json) -> None:
-            hop.post = str(result.get("postData", ""))
+            if "postData" in result:
+                hop.post = str(result["postData"])
 
         wanted: Json = {"requestId": params["requestId"]}
         self.send("Network.getRequestPostData", wanted, session, keep)

@@ -31,6 +31,8 @@ RUNTIME = '''
         response = self.http.request(
             method, url, params=query or None, headers=sent, follow_redirects=redirects, **body
         )
+        if method != "GET":
+            self._pages.clear()  # signing in or out changes the tokens pages hand out
         if redirects or not response.is_redirect:
             response.raise_for_status()
         self._received.update({k.lower(): v for k, v in response.headers.items()})
@@ -38,7 +40,11 @@ RUNTIME = '''
 
     def _json(self, name: str, method: str, url: str, **kwargs: Any) -> Any:
         response = self._send(method, url, **kwargs)
-        result = response.json() if response.content else None
+        try:
+            result = response.json() if response.content else None
+        except ValueError:
+            where = response.url.path
+            raise RuntimeError(f"{url}: {where} did not answer JSON. Sign in first?") from None
         self._seen[name] = result
         return result
 
@@ -68,11 +74,22 @@ RUNTIME = '''
             raise LookupError(f"call {source}(...) first, or pass {wanted}=...")
         return self._received[name]
 
+    def _take_over_cookies(self, response: httpx.Response) -> None:
+        """A cookie the site sets replaces the one of the same name passed as ``cookies=``."""
+        for name in response.cookies.keys():
+            try:
+                self.http.cookies.jar.clear("", "/", name)
+            except KeyError:
+                pass
+
+    def _stored(self, name: str) -> str | None:
+        # http.cookies.get() raises when one name is set for two paths or domains.
+        return next((c.value for c in self.http.cookies.jar if c.name == name), None)
+
     def _cookie(self, name: str) -> str:
-        value = self.http.cookies.get(name)
-        if value is None:
+        if self._stored(name) is None:
             self.http.get("/")  # most sites set their session cookies on the first page
-            value = self.http.cookies.get(name)
+        value = self._stored(name)
         if value is None:
             raise LookupError(f"no {name!r} cookie: sign in first, or pass cookies=")
         return value
@@ -87,10 +104,13 @@ RUNTIME = '''
         if kind == "header":
             value = response.headers.get(name)
         elif kind == "cookie":
-            value = self.http.cookies.get(name)
+            value = self._stored(name)
         else:
             value = _tag(response.text, kind, name)
         if value is None:
+            del self._pages[url]  # look again next time: signing in changes the page
+            if response.history:
+                raise LookupError(f"{url} redirects to {response.url.path}: sign in first")
             raise LookupError(f"no {kind} {name!r} on {url}")
         return value
 

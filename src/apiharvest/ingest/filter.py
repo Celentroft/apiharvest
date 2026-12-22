@@ -7,6 +7,7 @@ from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
+from typing import cast
 
 from apiharvest.ingest.formats import is_binary_api_mime
 from apiharvest.ingest.har import Exchange
@@ -31,6 +32,8 @@ _NOT_API_TYPES = frozenset({
 _JSONP_PARAMS = frozenset({"callback", "jsonp", "jsoncallback", "cb"})
 _DEV_SOCKET = re.compile(r"(_next/webpack-hmr|sockjs-node|__vite|/__webpack|livereload)")
 _NOT_API_MIMES = ("application/speculationrules", "text/css", "text/javascript")
+_FORM_MIMES = ("application/x-www-form-urlencoded", "multipart/")
+_PASSWORD_FIELD = re.compile(r"passw|passcode|^pwd$|^pass$|\[(pwd|pass)\]", re.IGNORECASE)
 
 
 def is_api_call(exchange: Exchange) -> bool:
@@ -43,6 +46,8 @@ def is_api_call(exchange: Exchange) -> bool:
         )
     if exchange.method not in API_METHODS or exchange.status == 0:
         return False
+    if _is_sign_in(exchange):
+        return True
     if exchange.resource_type in _NOT_API_TYPES:
         return False
     if exchange.path.lower().endswith(STATIC_EXTENSIONS):
@@ -70,6 +75,18 @@ def is_api_call(exchange: Exchange) -> bool:
         _looks_like_fetch(exchange)
         and exchange.status < 400
         and (exchange.status in (204, 304) or not mime or "json" in mime)
+    )
+
+
+def _is_sign_in(exchange: Exchange) -> bool:
+    """A classic HTML sign-in: a form post that answers a page, which a client still needs."""
+    fields: object = exchange.request_body.value if exchange.request_body else None
+    return (
+        exchange.method == "POST"
+        and 200 <= exchange.status < 400
+        and (exchange.request_mime or "").startswith(_FORM_MIMES)
+        and isinstance(fields, dict)
+        and any(_PASSWORD_FIELD.search(name) for name in cast(dict[str, object], fields))
     )
 
 

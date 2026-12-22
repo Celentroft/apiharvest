@@ -52,7 +52,8 @@ with Client() as api:
 - One method per endpoint, `TypedDict` types for every schema, `httpx` as the only dependency.
   Where pagination was observed, `iter_<name>()` walks every page.
 - Ids are read from the endpoint that listed them. CSRF tokens and nonces are read from the
-  page, header or cookie that carried them. A login keeps its token for later calls.
+  page, header or cookie that carried them. A login keeps its token or session cookie for
+  later calls, HTML sign-in forms included.
 - **A write never picks its own target**: `delete_post()` without an id is an error, not the
   first post of the list.
 - Headers the site checks (`Accept`, `X-Requested-With`, `Origin`, …) are sent back.
@@ -110,9 +111,10 @@ WebSocket messages need a capture that includes them (Chrome and Edge do).
 - **Pagination**: page, offset, cursor, `Link: rel="next"`, or `next` / `has_more` in the
   response (`x-pagination`).
 - **Noise filtering**: assets, CORS preflights, media streams, failed requests, beacons
-  (`sendBeacon` analytics) and speculation rules are dropped. HTML fragments loaded by scripts
-  and redirects under an API prefix are kept. A cached `304` that still holds its body counts
-  as `200`. The busiest API host is kept by default (`--host`, `--all-hosts`).
+  (`sendBeacon` analytics) and speculation rules are dropped. HTML fragments loaded by scripts,
+  redirects under an API prefix and HTML sign-in forms are kept. A cached `304` that still
+  holds its body counts as `200`. The busiest API host is kept by default (`--host`,
+  `--all-hosts`).
 
 ## Install
 

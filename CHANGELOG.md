@@ -16,6 +16,9 @@ From capture to a working client.
 - **`apiharvest sdk`**: a Python client that runs. One method per endpoint, `TypedDict` types,
   chains resolved on the fly, pagination iterators, tokens kept after a login. A call that
   writes never picks its own target.
+- Classic HTML sign-in forms (a posted password, answered by a redirect) are kept, so the
+  client can sign in and hold the session. A cookie the site renews replaces the one passed
+  as `cookies=`, and a signed-out call says to sign in.
 - Every command accepts several captures and merges them.
 - Python and curl snippets send back the headers the site checks, and `GET` snippets call the
   endpoint that gives their ids first.

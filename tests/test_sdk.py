@@ -325,3 +325,129 @@ def test_every_kind_of_traffic_gives_a_working_client(tmp_path: Path) -> None:
     client.get_search(q="z")
     assert dict(sent[-1].url.params) == {"q": "z", "api_key": "k2"}
     assert "k1" not in source and "dXNlcjpwYXNz" not in source
+
+
+# -- a classic site: HTML sign-in form, session cookie renewed on every answer ---------------
+
+
+@dataclass
+class Office:
+    token: str = field(default_factory=lambda: secrets.token_hex(16))
+    session: str = field(default_factory=lambda: secrets.token_hex(16))
+
+    def renew(self) -> None:
+        self.token, self.session = secrets.token_hex(16), secrets.token_hex(16)
+
+
+class _FormHandler(BaseHTTPRequestHandler):
+    office: Office
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+    def do_GET(self) -> None:
+        if self.path == "/login":
+            form = f'<form><input type="hidden" name="_token" value="{self.office.token}"></form>'
+            return self._reply(200, form, "text/html")
+        if self.headers.get("cookie") != f"sid={self.office.session}":
+            return self._reply(302, "", "text/html", Location="/login")
+        self.office.session = secrets.token_hex(16)  # as Laravel does
+        cookie = f"sid={self.office.session}; Path=/"
+        if self.path == "/home":
+            page = f'<meta name="csrf-token" content="{self.office.token}">'
+            return self._reply(200, page, "text/html", **{"Set-Cookie": cookie})
+        if self.headers.get("x-csrf-token") != self.office.token:
+            return self._reply(419, "{}", "application/json")
+        rows: object = [{"id": "rep_8f3a91c2", "total": 3}, {"id": "rep_b07d24e9", "total": 4}]
+        if self.path != "/api/reports":
+            rows = {"id": self.path.rsplit("/", 1)[1], "lines": []}
+        return self._reply(200, json.dumps(rows), "application/json", **{"Set-Cookie": cookie})
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("content-length", 0))
+        form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode()).items()}
+        if form.get("_token") != self.office.token or form.get("password") != PASSWORD:
+            return self._reply(302, "", "text/html", Location="/login")
+        cookie = f"sid={self.office.session}; Path=/"
+        return self._reply(302, "", "text/html", Location="/home", **{"Set-Cookie": cookie})
+
+    def _reply(self, status: int, body: str, mime: str, **headers: str) -> None:
+        self.send_response(status)
+        for name, value in {"Content-Type": mime, **headers}.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body.encode())))
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+
+@pytest.fixture
+def office() -> Iterator[tuple[Office, str]]:
+    state = Office()
+    handler = type("Handler", (_FormHandler,), {"office": state})
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield state, f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def record_office(state: Office, base: str, path: Path) -> Path:
+    entries: list[dict[str, object]] = []
+
+    def keep(response: httpx.Response) -> None:
+        response.read()
+        request = response.request
+        mime = response.headers["content-type"]
+        entries.append({
+            "request": {
+                "method": request.method,
+                "url": str(request.url),
+                "headers": [{"name": k, "value": v} for k, v in request.headers.items()],
+                "postData": {"mimeType": request.headers["content-type"],
+                             "text": request.content.decode()} if request.content else None,
+            },
+            "response": {
+                "status": response.status_code,
+                "headers": [{"name": k, "value": v} for k, v in response.headers.items()],
+                "content": {"mimeType": mime, "text": response.text},
+            },
+            "_resourceType": "fetch" if request.url.path.startswith("/api/") else "document",
+        })  # fmt: skip
+
+    with httpx.Client(base_url=base, event_hooks={"response": [keep]}) as browser:
+        browser.get("/login")
+        browser.post("/session", data={"_token": state.token, "password": PASSWORD})
+        browser.get("/home")
+        ajax = {"X-CSRF-Token": state.token, "Accept": "application/json"}
+        for url in ("/api/reports", "/api/reports/rep_8f3a91c2", "/api/reports/rep_b07d24e9"):
+            browser.get(url, headers=ajax)
+    return write_har(path, *entries)
+
+
+def test_a_form_sign_in_keeps_the_session(office: tuple[Office, str], tmp_path: Path) -> None:
+    state, base = office
+    har = record_office(state, base, tmp_path / "office.har")
+    old_secrets = (state.token, state.session, PASSWORD)
+    state.renew()
+
+    source, client_module = generate(har)
+
+    assert not [s for s in old_secrets if s in source]
+    with client_module["Client"](base) as client:
+        with pytest.raises(LookupError, match="sign in first"):
+            client.list_reports()
+        assert client.create_session(password=PASSWORD) == "/home"  # reads _token by itself
+        assert client.list_reports()[0]["id"] == "rep_8f3a91c2"  # the failed try was not cached
+        assert client.get_report()["id"] == "rep_8f3a91c2"
+
+    # A session taken from a browser: the site's new cookie must replace the one we passed.
+    with client_module["Client"](base, cookies={"sid": state.session}) as client:
+        client.list_reports()
+        client.list_reports()
+        assert client._cookie("sid") == state.session
+
+    stale = client_module["Client"](base, cookies={"sid": "expired"})
+    with stale as client, pytest.raises(LookupError, match="sign in first"):
+        client.list_reports()

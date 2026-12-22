@@ -1,3 +1,5 @@
+from typing import cast
+
 import pytest
 
 from apiharvest.ingest.filter import choose, is_telemetry_host, select
@@ -96,3 +98,19 @@ def test_beacons_without_resource_types_do_not_win_the_main_host() -> None:
     exchanges = parse_har(har(*beacons, *api)).exchanges
     assert choose(exchanges).hosts == ["api.shop.test"]
     assert choose(exchanges, ["collector.shop.test"]).hosts == ["collector.shop.test"]
+
+
+def test_a_sign_in_form_is_kept_though_it_answers_a_page() -> None:
+    def form(path: str, body: str, status: int = 302) -> dict[str, object]:
+        item = entry("POST", "https://s.test" + path, status=status, response_mime="text/html")
+        request = cast("dict[str, object]", item["request"])
+        request["postData"] = {"mimeType": "application/x-www-form-urlencoded", "text": body}
+        return _typed(item, "document")
+
+    exchanges = parse_har(har(
+        form("/session", "_token=abc&user%5Bpassword%5D=x"),
+        form("/login", "email=a&pwd=x"),
+        form("/search", "q=shoes"),
+        form("/refused", "password=x", status=403),
+    )).exchanges  # fmt: skip
+    assert [e.path for e in select(exchanges)] == ["/session", "/login"]

@@ -253,6 +253,7 @@ class _Generator:
             "            cookies=cookies,",
             "            timeout=timeout,",
             "            follow_redirects=True,",
+            '            event_hooks={"response": [self._take_over_cookies]},',
         ]
         if basic:
             lines.append("            auth=auth,")

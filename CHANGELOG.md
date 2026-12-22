@@ -4,10 +4,23 @@ All notable changes are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0] - unreleased
+
+From capture to a working client.
 
 ### Added
 
+- **Call chains**: for every request value, the earlier response it was read from (JSON field,
+  header, cookie, `<meta>` or hidden input). Shown by `inspect` and `show`, in the explorer
+  (new `5 Flow` tab), and written to the spec as OpenAPI `links` and `x-needs`.
+- **`apiharvest sdk`**: a Python client that runs. One method per endpoint, `TypedDict` types,
+  chains resolved on the fly, pagination iterators, tokens kept after a login. A call that
+  writes never picks its own target.
+- Every command accepts several captures and merges them.
+- Python and curl snippets send back the headers the site checks, and `GET` snippets call the
+  endpoint that gives their ids first.
+- A warning when a Chrome export has no cookie or `Authorization` header (the default
+  "sanitized" export), since authentication cannot be detected from it.
 - `apiharvest explore`: full-screen explorer with search, schema trees, example bodies,
   Python and curl snippets, and the OpenAPI fragment of each endpoint.
 - GraphQL (one operation per name) and JSON-RPC (one operation per method).
@@ -18,6 +31,7 @@ All notable changes are listed here. The format follows
 
 ### Changed
 
+- Path placeholders in snippets are `1` instead of `0`, and paging parameters are left out.
 - Bigger logo, matching the launch video.
 - CI runs the tests on Linux, Windows and macOS.
 

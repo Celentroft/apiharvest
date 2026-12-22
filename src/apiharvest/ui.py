@@ -33,6 +33,7 @@ from rich.text import Text
 from rich.tree import Tree
 
 from apiharvest import __version__
+from apiharvest.emit.chains import chains
 from apiharvest.emit.report import returns_label
 from apiharvest.emit.typesig import ref_name, short_type
 
@@ -94,13 +95,32 @@ class Glyphs:
     spinner: str
     box: Box
     logo: bool
+    tee: str = "├─"
+    corner: str = "└─"
+    back: str = "←"
 
 
 FANCY = Glyphs("fancy", "✓", "✗", "→", "●", "○", "━", "─", "›", "·", "…", "dots", box.ROUNDED, True)
 # Only WGL4 characters: present in Consolas and Lucida Console, the classic console fonts.
 SAFE = Glyphs("safe", "√", "x", "→", "●", "○", "█", "░", "›", "·", "…", "point", box.SQUARE, True)
 ASCII = Glyphs(
-    "ascii", "+", "x", "->", "*", "o", "#", ".", ">", "|", "...", "line", box.ASCII, False
+    "ascii",
+    "+",
+    "x",
+    "->",
+    "*",
+    "o",
+    "#",
+    ".",
+    ">",
+    "|",
+    "...",
+    "line",
+    box.ASCII,
+    False,
+    "|-",
+    "`-",
+    "<-",
 )
 PROFILES = {g.name: g for g in (FANCY, SAFE, ASCII)}
 
@@ -180,6 +200,11 @@ _LOGO = (
     "█▀█ █▀▀ █ █▀█ █▀█ █▀▄ ▀▄▀ ██▄ ▄█  █ ",
 )
 TAGLINE = "reverse-engineer web APIs from browser captures"
+NO_CREDENTIALS = (
+    "No cookie or Authorization header in this capture, so authentication cannot be detected. "
+    "Chrome removes them by default: in DevTools settings > Network, enable 'Allow to generate "
+    "HAR with sensitive data', then export with sensitive data. Keep that file private."
+)
 _PIXELS = {" ": (False, False), "▀": (True, False), "▄": (False, True), "█": (True, True)}
 BIG_LOGO_WIDTH = 2 * len(_LOGO[0])
 _SHINE = "#ffe8c2"
@@ -451,6 +476,50 @@ def endpoints_block(endpoints: list[Json]) -> Group:
     return Group(section_title("Endpoints", len(endpoints)), _pad(table, (1, 0, 1, 2)))
 
 
+def chains_block(endpoints: list[Json], limit: int = 8, fan_out: int = 4) -> Group | None:
+    """Which response gives the values other endpoints ask for."""
+    found = chains(endpoints)
+    if not found:
+        return None
+    shown = [(chain, chain.into[:fan_out]) for chain in found[:limit]]
+    width = max(len(name) for _, into in shown for name, _ in into)
+    rows: list[RenderableType] = []
+    for chain, into in shown:
+        rows.append(Text.assemble(source_text(chain.source), "  ", (chain.take, TYPE)))
+        hidden = len(chain.into) - len(into)
+        for position, (name, consumer) in enumerate(into):
+            last = position == len(into) - 1 and not hidden
+            line = Text.assemble((f"  {g().corner if last else g().tee}{g().arrow} ", FAINT))
+            line.append(f"{name:<{width}}  ", style=f"bold {PARAM}")
+            line.append_text(route_text(consumer))
+            rows.append(line)
+        if hidden:
+            rows.append(Text(f"  {g().corner}{g().arrow} +{hidden} more", style=MUTED))
+    if len(found) > limit:
+        rows.append(hint(f"{len(found) - limit} more values travel; see show"))
+    total = sum(len(c.into) for c in found)
+    return Group(section_title("Chains", total), _pad(Group(*rows), (1, 0, 1, 2)))
+
+
+def source_text(source: str) -> Text:
+    """``GET /users``, or a page: its host is dimmed so the route stands out."""
+    method, _, rest = source.partition(" ")
+    if "://" not in rest:
+        return route_text(source)
+    host, slash, path = rest.split("://", 1)[1].partition("/")
+    text = Text.assemble((method, f"bold {METHOD_COLORS.get(method, MUTED)}"), " ")
+    text.append(f"page {host}", style=MUTED)
+    text.append_text(path_text(slash + path))
+    return text
+
+
+def route_text(route: str) -> Text:
+    method, _, path = route.partition(" ")
+    text = Text.assemble((f"{method:<6} ", f"bold {METHOD_COLORS.get(method, MUTED)}"))
+    text.append_text(path_text(path))
+    return text
+
+
 def _chips(endpoint: Json) -> Text:
     text = Text()
     if endpoint["security"]:
@@ -463,11 +532,12 @@ def _chips(endpoint: Json) -> Text:
     return text
 
 
-def next_steps(capture: str, first: str, tip: str | None) -> Group:
-    name = f'"{capture}"' if " " in capture else capture
+def next_steps(captures: list[str], first: str, tip: str | None) -> Group:
+    name = " ".join(f'"{c}"' if " " in c else c for c in captures)
     commands = [
         (f"apiharvest explore {name}", "browse everything, full screen"),
         (f'apiharvest show {name} "{first}"', "one endpoint in detail"),
+        (f"apiharvest sdk {name} -o client.py", "Python client that runs"),
         (f"apiharvest spec {name} -o openapi.yaml", "OpenAPI 3.1 spec"),
         (f"apiharvest report {name} -f md -o API.md", "readable report"),
     ]
@@ -519,6 +589,20 @@ def endpoint_detail(endpoint: Json, schemas: Mapping[str, Json]) -> RenderableTy
                 Text("required", style="bold") if p["required"] else Text("optional", style=FAINT),
             )
         parts += [_label("Parameters"), _pad(table, (0, 0, 0, 2))]
+
+    needs = cast(list[Json], endpoint["needs"])
+    if needs:
+        table = Table.grid(padding=(0, 2))
+        for _ in range(4):
+            table.add_column(no_wrap=True)
+        for need in needs:
+            table.add_row(
+                Text(str(need["name"]), style=f"bold {PARAM}"),
+                Text.assemble((f"{g().back} ", MUTED), source_text(str(need["from"]))),
+                Text(str(need["take"]), style=TYPE),
+                Text(f"{need['seen']}/{need['calls']} calls", style=FAINT),
+            )
+        parts += [_label("Needs first"), _pad(table, (0, 0, 0, 2))]
 
     body = cast(Json | None, endpoint["requestBody"])
     if body is not None:

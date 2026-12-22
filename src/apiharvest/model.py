@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import cast
 
-from apiharvest.infer.auth import AuthScheme, analyze
+from apiharvest.infer.auth import AuthScheme, analyze, replay_headers
+from apiharvest.infer.flow import Call, Need, trace
 from apiharvest.infer.paging import NESTED_CONTAINERS, Pagination, detect
 from apiharvest.infer.paths import DEFAULT_THRESHOLD, KeyInfo, PathTemplater
 from apiharvest.infer.protocols import expand
@@ -17,6 +19,9 @@ from apiharvest.patterns import id_kind
 
 METHOD_ORDER = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "TRACE", "WS")
 EVENT_STREAM = "text/event-stream"
+# A GraphQL document is app code, unless values are written into it: strings, long numbers, ids.
+_LITERAL_DATA = re.compile(r'"|\d{4,}|(?:id|number)\w*\s*:\s*-?\d', re.IGNORECASE)
+_QUERY_HASH = re.compile(r"^[0-9a-f]{64}$")
 
 
 def pick(counter: Counter[str]) -> str | None:
@@ -61,6 +66,18 @@ class Operation:
     sent: int = 0  # WebSocket frames
     received: int = 0
     events: int = 0  # server-sent events
+    replay: dict[str, Counter[str]] = field(default_factory=dict[str, "Counter[str]"])
+    document: str | None = None  # the GraphQL document, when it holds no literal value
+    persisted: str | None = None  # hash of a persisted GraphQL query
+
+    @property
+    def replay_headers(self) -> dict[str, str]:
+        """Headers sent with most calls, to send back when replaying them."""
+        result: dict[str, str] = {}
+        for name, values in self.replay.items():
+            if values.total() * 2 >= self.calls and (value := pick(values)) is not None:
+                result[name] = value
+        return result
 
     @property
     def key(self) -> str:
@@ -106,6 +123,10 @@ class Operation:
         if exchange.protocol != "http":
             self.protocol = exchange.protocol
             self.name = exchange.operation
+        if exchange.protocol == "graphql" and exchange.request_body is not None:
+            self._remember_document(exchange.request_body.value)
+        for name, value in replay_headers(exchange).items():
+            self.replay.setdefault(name, Counter())[value] += 1
 
         auth = analyze(exchange)
         for scheme in {s.id: s for s in auth.schemes}.values():
@@ -158,6 +179,21 @@ class Operation:
             response.binary = True
         return auth.schemes
 
+    def _remember_document(self, payload: object) -> None:
+        if not isinstance(payload, dict):
+            return
+        fields = cast(dict[str, object], payload)
+        query = fields.get("query")
+        if isinstance(query, str) and not _LITERAL_DATA.search(query):
+            self.document = self.document or query
+        extensions = fields.get("extensions")
+        if isinstance(extensions, dict):
+            persisted = cast(dict[str, object], extensions).get("persistedQuery")
+            if isinstance(persisted, dict):
+                digest = cast(dict[str, object], persisted).get("sha256Hash")
+                if isinstance(digest, str) and _QUERY_HASH.match(digest):
+                    self.persisted = digest
+
     def _add_messages(self, exchange: Exchange) -> None:
         """A WebSocket connection: the body is what the client sends, the 101 what it gets."""
         response = self.responses.setdefault(101, Response())
@@ -185,6 +221,8 @@ class ApiModel:
     requests: int
     auth: dict[str, AuthScheme] = field(default_factory=dict[str, AuthScheme])
     unmatched: int = 0
+    # endpoint key -> inputs whose values come from an earlier response
+    needs: dict[str, list[Need]] = field(default_factory=dict[str, list[Need]])
 
     @property
     def paths(self) -> list[str]:
@@ -202,14 +240,22 @@ def build_model(
     *,
     threshold: int = DEFAULT_THRESHOLD,
     templates: Iterable[str] = (),
+    context: Sequence[Exchange] = (),
 ) -> ApiModel:
     """Template paths per host (so two hosts never mix), then fold calls into operations."""
     calls = len(exchanges)
+    modelled = {(e.capture, e.order) for e in exchanges}
+    # Pages and other hosts are not endpoints, but values are read from them too.
+    traced = [Call(e) for e in context if (e.capture, e.order) not in modelled]
     exchanges = expand(exchanges)
     template_list = list(templates)
     by_host: dict[str, list[Exchange]] = {}
     for exchange in exchanges:
         by_host.setdefault(exchange.host, []).append(exchange)
+    traced = [
+        replace(call, label=_label(call.exchange, by_host, threshold, template_list))
+        for call in traced
+    ]
     templaters = {
         host: PathTemplater(
             ((e.path, response_keys(e)) for e in group),
@@ -227,6 +273,7 @@ def build_model(
         resolved = templaters[exchange.host].resolve(exchange.path)
         if resolved is None:
             unmatched += 1
+            traced.append(Call(exchange))
             continue
         servers[exchange.origin] += 1
         method = "WS" if exchange.protocol == "ws" else exchange.method
@@ -239,6 +286,7 @@ def build_model(
             operation = operations[key] = Operation(method, template)
         for scheme in operation.add(exchange, resolved.params):
             schemes.setdefault(scheme.id, scheme)
+        traced.append(Call(exchange, operation.key, tuple(resolved.params)))
 
     ordered = sorted(operations.values(), key=lambda op: (op.template, _method_rank(op.method)))
     return ApiModel(
@@ -247,7 +295,22 @@ def build_model(
         requests=calls,
         auth=dict(sorted(schemes.items())),
         unmatched=unmatched,
+        needs=trace(traced),
     )
+
+
+def _label(
+    exchange: Exchange,
+    by_host: dict[str, list[Exchange]],
+    threshold: int,
+    templates: list[str],
+) -> str:
+    """Name a page or another request, templating its path like the endpoints are."""
+    # A prefix rule names leading values: apply it to the prefix page itself too.
+    templates = templates + [t.removesuffix("/**") for t in templates if t.endswith("/**")]
+    paths = [(e.path, None) for e in by_host.get(exchange.host, [])] + [(exchange.path, None)]
+    resolved = PathTemplater(paths, threshold=threshold, templates=templates).resolve(exchange.path)
+    return f"{exchange.method} {exchange.origin}{resolved.template}" if resolved else ""
 
 
 def response_keys(exchange: Exchange) -> KeyInfo | None:

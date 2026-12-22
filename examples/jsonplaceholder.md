@@ -1,6 +1,6 @@
 # jsonplaceholder.typicode.com API
 
-Inferred by **apiharvest 0.1.0** from **15** API calls (18 requests in `jsonplaceholder.har`). Only observed behaviour is described.
+Inferred by **apiharvest 0.2.0** from **15** API calls (18 requests in `jsonplaceholder.har`). Only observed behaviour is described.
 
 | Endpoints | Paths | Hosts | Auth |
 |---:|---:|---|---|
@@ -63,6 +63,10 @@ List comments · 1 call · tag `comments`
   Comment[]
   ```
 
+**Needs a value from an earlier response**
+
+- `postId` ← `[].id` of `GET /posts`
+
 <a id="list-posts"></a>
 
 ### `GET /posts`
@@ -101,6 +105,10 @@ CreatePostRequest
   Post
   ```
 
+**Needs a value from an earlier response**
+
+- `userId` ← `[].id` of `GET /users`
+
 <a id="get-post"></a>
 
 ### `GET /posts/{post_id}`
@@ -118,6 +126,10 @@ Get post · 2 calls · tag `posts`
   ```ts
   Post
   ```
+
+**Needs a value from an earlier response**
+
+- `post_id` ← `[].id` of `GET /posts`
 
 <a id="replace-post"></a>
 
@@ -143,6 +155,12 @@ Post
   Post
   ```
 
+**Needs a value from an earlier response**
+
+- `post_id` ← `[].id` of `GET /posts`
+- `id` ← `[].id` of `GET /posts`
+- `userId` ← `[].id` of `GET /users`
+
 <a id="update-post"></a>
 
 ### `PATCH /posts/{post_id}`
@@ -167,6 +185,10 @@ UpdatePostRequest
   Post
   ```
 
+**Needs a value from an earlier response**
+
+- `post_id` ← `[].id` of `GET /posts`
+
 <a id="delete-post"></a>
 
 ### `DELETE /posts/{post_id}`
@@ -184,6 +206,10 @@ Delete post · 1 call · tag `posts`
   ```ts
   object
   ```
+
+**Needs a value from an earlier response**
+
+- `post_id` ← `[].id` of `GET /posts`
 
 <a id="list-post-comments"></a>
 
@@ -203,6 +229,10 @@ List post comments · 1 call · tag `posts`
   Comment[]
   ```
 
+**Needs a value from an earlier response**
+
+- `post_id` ← `[].id` of `GET /posts`
+
 <a id="list-todos"></a>
 
 ### `GET /todos`
@@ -221,6 +251,10 @@ List todos · 1 call · tag `todos`
   ```ts
   Todo[]
   ```
+
+**Needs a value from an earlier response**
+
+- `userId` ← `[].id` of `GET /users`
 
 <a id="list-users"></a>
 
@@ -254,6 +288,10 @@ Get user · 2 calls · tag `users`
   User
   ```
 
+**Needs a value from an earlier response**
+
+- `user_id` ← `[].userId` of `GET /posts`
+
 <a id="list-user-todos"></a>
 
 ### `GET /users/{user_id}/todos`
@@ -271,6 +309,10 @@ List user todos · 1 call · tag `users`
   ```ts
   Todo[]
   ```
+
+**Needs a value from an earlier response**
+
+- `user_id` ← `[].id` of `GET /users`
 
 ## Schemas
 

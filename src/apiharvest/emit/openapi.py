@@ -19,6 +19,7 @@ from typing import cast
 import yaml
 
 from apiharvest import __version__
+from apiharvest.infer.flow import ANY, ITEM
 from apiharvest.infer.paths import split_path, template_params
 from apiharvest.infer.schema import DEFAULT_OPTIONS, InferOptions, Schema, without_enums
 from apiharvest.model import ApiModel, Operation
@@ -68,6 +69,7 @@ def to_openapi(
                 if {"url": origin} not in servers:
                     servers.append({"url": origin})
 
+    _describe_chains(model, rendered)
     host = model.servers[0].split("://", 1)[-1] if model.servers else "captured"
     document: dict[str, object] = {
         "openapi": "3.1.0",
@@ -103,6 +105,46 @@ def _tag(op: Operation) -> str:
     if op.protocol in ("graphql", "jsonrpc"):
         return op.protocol
     return tag_for(op.route)
+
+
+def _describe_chains(model: ApiModel, rendered: dict[str, dict[str, object]]) -> None:
+    """``x-needs`` on the endpoint that takes a value, OpenAPI ``links`` on the one giving it."""
+    for consumer, needs in model.needs.items():
+        target = rendered[consumer]
+        target["x-needs"] = [
+            {
+                "in": need.location,
+                "name": need.name,
+                "from": need.source.label,
+                "take": need.source.take,
+                "seen": need.seen,
+                "calls": need.calls,
+            }
+            for need in needs
+        ]
+        for need in needs:
+            pointer = _pointer(need.source.path)
+            producer = rendered.get(need.source.operation or "")
+            in_link = need.location in ("path", "query", "header")
+            if producer is None or need.source.kind != "json" or not in_link or pointer is None:
+                continue
+            responses = cast(dict[str, dict[str, object]], producer["responses"])
+            success = next((r for s, r in responses.items() if s.startswith("2")), None)
+            if success is None:
+                continue
+            links = cast(dict[str, dict[str, object]], success.setdefault("links", {}))
+            operation_name = str(target["operationId"])
+            link = links.setdefault(operation_name, {"operationId": operation_name})
+            parameters = cast(dict[str, str], link.setdefault("parameters", {}))
+            parameters[f"{need.location}.{need.name}"] = f"$response.body#{pointer}"
+
+
+def _pointer(path: tuple[str, ...]) -> str | None:
+    """A JSON pointer to the first matching value, or ``None`` when a key is data."""
+    if ANY in path:
+        return None
+    parts = ["0" if p == ITEM else p.replace("~", "~0").replace("/", "~1") for p in path]
+    return "".join(f"/{p}" for p in parts)
 
 
 def _naming_priority(op: Operation) -> int:
@@ -309,6 +351,12 @@ def _operation(
     }
     if op.name is not None:
         result[f"x-{op.protocol}-operation"] = op.name
+    if op.document and options.enums:
+        result["x-graphql-document"] = op.document
+    if op.persisted:
+        result["x-graphql-persisted"] = op.persisted
+    if op.replay_headers:
+        result["x-replay-headers"] = op.replay_headers
     if op.protocol == "ws":
         result["x-messages"] = {"sent": op.sent, "received": op.received}
     elif op.events:

@@ -26,7 +26,7 @@ def report() -> dict[str, Any]:
 def test_report_structure(report: dict[str, Any]) -> None:
     assert report["summary"] == {
         "requests": 5, "apiCalls": 2, "endpoints": 2, "paths": 1,
-        "hosts": ["https://api.t.test"], "otherHosts": ["x.test"], "skippedEntries": 1,
+        "hosts": ["https://api.t.test"], "otherHosts": ["x.test"], "skippedEntries": 1, "withoutCredentials": False,
     }  # fmt: skip
     listing, create = report["endpoints"]
     assert listing["pagination"] == {

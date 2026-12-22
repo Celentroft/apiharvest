@@ -25,6 +25,7 @@ class CaptureInfo:
     requests: int  # every request in the file
     skipped: int  # entries that could not be read
     other_hosts: tuple[str, ...]  # hosts with API calls left out of the model
+    without_credentials: bool = False  # sanitized export: authentication is invisible
 
 
 def build_report(model: ApiModel, document: Json, capture: CaptureInfo) -> Json:
@@ -89,6 +90,24 @@ def build_report(model: ApiModel, document: Json, capture: CaptureInfo) -> Json:
             "route": op.route,
             "messages": {"sent": op.sent, "received": op.received} if op.protocol == "ws" else None,
             "events": op.events,
+            "needs": [
+                {
+                    "in": need.location,
+                    "name": need.name,
+                    "from": need.source.label,
+                    "operation": need.source.operation,
+                    "kind": need.source.kind,
+                    "path": list(need.source.path),
+                    "take": need.source.take,
+                    "seen": need.seen,
+                    "calls": need.calls,
+                }
+                for need in model.needs.get(op.key, [])
+            ],
+            "replayHeaders": op.replay_headers,
+            "graphql": {"document": spec.get("x-graphql-document"), "persisted": op.persisted}
+            if op.protocol == "graphql"
+            else None,
         })  # fmt: skip
 
     return {
@@ -103,6 +122,7 @@ def build_report(model: ApiModel, document: Json, capture: CaptureInfo) -> Json:
             "hosts": model.servers,
             "otherHosts": list(capture.other_hosts),
             "skippedEntries": capture.skipped,
+            "withoutCredentials": capture.without_credentials,
         },
         "auth": [{"id": s.id, "label": s.label, **s.openapi()} for s in model.auth.values()],
         "endpoints": endpoints,
@@ -220,6 +240,10 @@ def _markdown_endpoint(e: Json) -> list[str]:
             out += ["", "  ```ts", *("  " + ln for ln in str(r["type"]).splitlines()), "  ```"]
         else:
             out.append(line)
+    needs = cast(list[Json], e["needs"])
+    if needs:
+        out += ["", "**Needs a value from an earlier response**", ""]
+        out += [f"- `{n['name']}` ← `{n['take']}` of `{n['from']}`" for n in needs]
     pagination = cast(Json | None, e["pagination"])
     if pagination:
         out += ["", f"**Pagination** · {_pagination_text(pagination)}"]
@@ -324,6 +348,8 @@ def to_text(report: Json) -> str:
             if "type" in r:
                 head += f"  {_indent(str(r['type']), 10)}"
             out.append(head)
+        for need in cast(list[Json], e["needs"]):
+            out.append(f"  needs   {need['name']:<20} from {need['from']}  [{need['take']}]")
         pagination = cast(Json | None, e["pagination"])
         if pagination:
             out.append(f"  paging  {_pagination_text(pagination).replace('`', '')}")

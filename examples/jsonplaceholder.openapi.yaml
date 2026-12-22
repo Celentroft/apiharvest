@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: jsonplaceholder.typicode.com API
   version: 1.0.0
-  description: 'Inferred by apiharvest 0.1.0 from 15 captured requests. Review before relying on it: only
+  description: 'Inferred by apiharvest 0.2.0 from 15 captured requests. Review before relying on it: only
     observed behaviour is described.'
 servers:
 - url: https://jsonplaceholder.typicode.com
@@ -19,6 +19,8 @@ paths:
       summary: List album photos
       tags:
       - albums
+      x-replay-headers:
+        Accept: application/json
       parameters:
       - name: album_id
         in: path
@@ -45,6 +47,8 @@ paths:
       summary: List comments
       tags:
       - comments
+      x-replay-headers:
+        Accept: application/json
       parameters:
       - name: postId
         in: query
@@ -60,12 +64,21 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/Comment'
+      x-needs:
+      - in: query
+        name: postId
+        from: GET /posts
+        take: '[].id'
+        seen: 1
+        calls: 1
   /posts:
     get:
       operationId: list_posts
       summary: List posts
       tags:
       - posts
+      x-replay-headers:
+        Accept: application/json
       parameters:
       - name: _limit
         in: query
@@ -81,11 +94,42 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/Post'
+          links:
+            delete_post:
+              operationId: delete_post
+              parameters:
+                path.post_id: $response.body#/0/id
+            get_post:
+              operationId: get_post
+              parameters:
+                path.post_id: $response.body#/0/id
+            list_post_comments:
+              operationId: list_post_comments
+              parameters:
+                path.post_id: $response.body#/0/id
+            get_user:
+              operationId: get_user
+              parameters:
+                path.user_id: $response.body#/0/userId
+            update_post:
+              operationId: update_post
+              parameters:
+                path.post_id: $response.body#/0/id
+            replace_post:
+              operationId: replace_post
+              parameters:
+                path.post_id: $response.body#/0/id
+            list_comments:
+              operationId: list_comments
+              parameters:
+                query.postId: $response.body#/0/id
     post:
       operationId: create_post
       summary: Create post
       tags:
       - posts
+      x-replay-headers:
+        Accept: application/json
       requestBody:
         required: true
         content:
@@ -99,12 +143,21 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Post'
+      x-needs:
+      - in: body
+        name: userId
+        from: GET /users
+        take: '[].id'
+        seen: 1
+        calls: 1
   /posts/{post_id}:
     get:
       operationId: get_post
       summary: Get post
       tags:
       - posts
+      x-replay-headers:
+        Accept: application/json
       parameters:
       - name: post_id
         in: path
@@ -118,11 +171,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Post'
+      x-needs:
+      - in: path
+        name: post_id
+        from: GET /posts
+        take: '[].id'
+        seen: 1
+        calls: 2
     put:
       operationId: replace_post
       summary: Replace post
       tags:
       - posts
+      x-replay-headers:
+        Accept: application/json
       parameters:
       - name: post_id
         in: path
@@ -142,11 +204,32 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Post'
+      x-needs:
+      - in: path
+        name: post_id
+        from: GET /posts
+        take: '[].id'
+        seen: 1
+        calls: 1
+      - in: body
+        name: id
+        from: GET /posts
+        take: '[].id'
+        seen: 1
+        calls: 1
+      - in: body
+        name: userId
+        from: GET /users
+        take: '[].id'
+        seen: 1
+        calls: 1
     patch:
       operationId: update_post
       summary: Update post
       tags:
       - posts
+      x-replay-headers:
+        Accept: application/json
       parameters:
       - name: post_id
         in: path
@@ -166,11 +249,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Post'
+      x-needs:
+      - in: path
+        name: post_id
+        from: GET /posts
+        take: '[].id'
+        seen: 1
+        calls: 1
     delete:
       operationId: delete_post
       summary: Delete post
       tags:
       - posts
+      x-replay-headers:
+        Accept: application/json
       parameters:
       - name: post_id
         in: path
@@ -184,12 +276,21 @@ paths:
             application/json:
               schema:
                 type: object
+      x-needs:
+      - in: path
+        name: post_id
+        from: GET /posts
+        take: '[].id'
+        seen: 1
+        calls: 1
   /posts/{post_id}/comments:
     get:
       operationId: list_post_comments
       summary: List post comments
       tags:
       - posts
+      x-replay-headers:
+        Accept: application/json
       parameters:
       - name: post_id
         in: path
@@ -205,12 +306,21 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/Comment'
+      x-needs:
+      - in: path
+        name: post_id
+        from: GET /posts
+        take: '[].id'
+        seen: 1
+        calls: 1
   /todos:
     get:
       operationId: list_todos
       summary: List todos
       tags:
       - todos
+      x-replay-headers:
+        Accept: application/json
       parameters:
       - name: userId
         in: query
@@ -231,12 +341,21 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/Todo'
+      x-needs:
+      - in: query
+        name: userId
+        from: GET /users
+        take: '[].id'
+        seen: 1
+        calls: 1
   /users:
     get:
       operationId: list_users
       summary: List users
       tags:
       - users
+      x-replay-headers:
+        Accept: application/json
       responses:
         '200':
           description: OK
@@ -246,12 +365,23 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/User'
+          links:
+            list_user_todos:
+              operationId: list_user_todos
+              parameters:
+                path.user_id: $response.body#/0/id
+            list_todos:
+              operationId: list_todos
+              parameters:
+                query.userId: $response.body#/0/id
   /users/{user_id}:
     get:
       operationId: get_user
       summary: Get user
       tags:
       - users
+      x-replay-headers:
+        Accept: application/json
       parameters:
       - name: user_id
         in: path
@@ -265,12 +395,21 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/User'
+      x-needs:
+      - in: path
+        name: user_id
+        from: GET /posts
+        take: '[].userId'
+        seen: 1
+        calls: 2
   /users/{user_id}/todos:
     get:
       operationId: list_user_todos
       summary: List user todos
       tags:
       - users
+      x-replay-headers:
+        Accept: application/json
       parameters:
       - name: user_id
         in: path
@@ -286,6 +425,13 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/Todo'
+      x-needs:
+      - in: path
+        name: user_id
+        from: GET /users
+        take: '[].id'
+        seen: 1
+        calls: 1
 components:
   schemas:
     Post:

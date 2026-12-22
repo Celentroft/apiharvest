@@ -1,6 +1,7 @@
 """Ready-to-edit client code for one endpoint: curl and Python.
 
 Everything comes from names and inferred types: values are placeholders, never captured ones.
+When a value was read from an earlier response, a GET snippet reads it the same way first.
 """
 
 from __future__ import annotations
@@ -10,7 +11,9 @@ import re
 from collections.abc import Mapping
 from typing import cast
 
+from apiharvest.emit.chains import key_of, shapes_result
 from apiharvest.emit.typesig import ref_name
+from apiharvest.infer.flow import ANY, ITEM
 from apiharvest.naming import snake
 
 type Json = dict[str, object]
@@ -18,6 +21,8 @@ type Json = dict[str, object]
 LANGUAGES = ("python", "curl")
 _MAX_DEPTH = 5
 _MAX_FIELDS = 12
+_MAX_HOPS = 3  # calls made before the one being shown
+_TAKEN_NAMES = frozenset({"os", "httpx", "response", "line", "json"})
 _PARAM = re.compile(r"\{([^}]+)\}")
 _FORMATS = {
     "email": "user@example.com",
@@ -92,6 +97,8 @@ class _Request:
             name: cast(Json, entry["schema"])
             for name, entry in cast(dict[str, Json], report["schemas"]).items()
         }
+        self.endpoint = endpoint
+        self.replay = cast(dict[str, str], endpoint.get("replayHeaders") or {})
         self.method = str(endpoint["method"])
         self.protocol = str(endpoint.get("protocol", "http"))
         self.name = cast(str | None, endpoint.get("name"))
@@ -100,12 +107,15 @@ class _Request:
         self.path = str(endpoint.get("route") or endpoint["path"])
         parameters = cast(list[Json], endpoint["parameters"])
         self.path_params = {
-            str(p["name"]): example(p["schema"], schemas) for p in parameters if p["in"] == "path"
+            # 1 rather than 0: ids usually start at 1
+            str(p["name"]): example(p["schema"], schemas) or 1
+            for p in parameters
+            if p["in"] == "path"
         }
         self.query = {
             str(p["name"]): example(p["schema"], schemas)
             for p in parameters
-            if p["in"] == "query" and p["required"]
+            if p["in"] == "query" and p["required"] and not shapes_result(str(p["name"]), endpoint)
         }
         self.headers = {
             str(p["name"]): _env(str(p["name"]))
@@ -166,7 +176,7 @@ def snippet(endpoint: Json, report: Json, language: str) -> str:
         raise ValueError(f"unknown language {language!r}, expected {' or '.join(LANGUAGES)}")
     if request.protocol == "ws":
         return _python_socket(request)
-    return _python(request)
+    return _python(request, report)
 
 
 def _curl(request: _Request) -> str:
@@ -177,6 +187,7 @@ def _curl(request: _Request) -> str:
     if request.protocol == "ws":
         return f'websocat "{url}"\n'
     lines = [f'curl -X {request.method} "{url}"']
+    lines += [f"-H '{n}: {v}'" for n, v in request.replay.items()]
     if request.bearer:
         lines.append('-H "Authorization: Bearer $TOKEN"')
     if request.basic:
@@ -197,29 +208,99 @@ def _curl(request: _Request) -> str:
             for key, value in cast(Json, request.body).items():
                 lines.append(f"--data-urlencode '{key}={value}'")
         else:
-            lines.append(f'-H "Content-Type: {request.body_mime}"')
+            if "Content-Type" not in request.replay:
+                lines.append(f'-H "Content-Type: {request.body_mime}"')
             lines.append("-d '" + json.dumps(request.body).replace("'", "'\\''") + "'")
-    return " \\\n  ".join(lines) + "\n"
+    notes = [
+        f"# {n['name']}: from {n['from']} -> {n['take']}\n"
+        for n in cast(list[Json], request.endpoint["needs"])
+    ]
+    return "".join(notes) + " \\\n  ".join(lines) + "\n"
 
 
-def _python(request: _Request) -> str:
-    env = request.bearer or request.basic or request.key_headers or request.headers
-    env = env or request.cookies or request.key_query
-    lines = ["import os", "", "import httpx", ""] if env else ["import httpx", ""]
+class _Code(str):
+    """A variable name: written as is, not as a string literal."""
+
+
+class _Prelude:
+    """The calls that read the values the shown request needs."""
+
+    def __init__(self, report: Json) -> None:
+        self.report = report
+        self.endpoints = {key_of(e): e for e in cast(list[Json], report["endpoints"])}
+        self.lines: list[str] = []
+        self.names = set(_TAKEN_NAMES)
+        self.read: dict[tuple[object, ...], str] = {}
+
+    def values_for(self, endpoint: Json, depth: int = 0) -> dict[tuple[str, str], str]:
+        """Write what reads the inputs of ``endpoint``: ``(where, name) -> variable``."""
+        result: dict[tuple[str, str], str] = {}
+        for need in cast(list[Json], endpoint.get("needs") or []):
+            where, name = str(need["in"]), str(need["name"])
+            variable = self._read(endpoint, need, depth)
+            if variable is None:
+                self.lines.append(f"# {name}: from {need['from']} -> {need['take']}")
+            else:
+                result[where, name] = variable
+        return result
+
+    def _read(self, endpoint: Json, need: Json, depth: int) -> str | None:
+        """Only reads are chained: a snippet that writes must not pick its own target."""
+        producer = self.endpoints.get(str(need["operation"]))
+        path = cast(list[str], need["path"])
+        if (
+            producer is None
+            or endpoint["method"] != "GET"
+            or producer["method"] != "GET"
+            or need["kind"] != "json"
+            or need["in"] == "bearer"
+            or ANY in path
+            or depth >= _MAX_HOPS
+        ):
+            return None
+        source = (need["operation"], *path)
+        if source not in self.read:
+            values = self.values_for(producer, depth + 1)
+            assignments, arguments = _arguments(_Request(producer, self.report), values, self)
+            variable = self.name(str(need["name"]))
+            steps = "".join("[0]" if p == ITEM else f"[{json.dumps(p)}]" for p in path)
+            call = f"httpx.get({_join(arguments)}).json(){steps}"
+            self.lines += [*assignments, f"{variable} = {call}"]
+            self.read[source] = variable
+        return self.read[source]
+
+    def name(self, wanted: str) -> str:
+        base = _env(wanted).lower()
+        candidate, n = base, 2
+        while candidate in self.names:
+            candidate, n = f"{base}_{n}", n + 1
+        self.names.add(candidate)
+        return candidate
+
+
+def _arguments(
+    request: _Request, values: dict[tuple[str, str], str], prelude: _Prelude
+) -> tuple[list[str], list[str]]:
+    """``(placeholders to assign first, arguments of the httpx call)``."""
+    assignments: list[str] = []
+    names: dict[str, str] = {}
     for name, value in request.path_params.items():
-        lines.append(f"{name} = {_literal(value)}")
-    if request.path_params:
-        lines.append("")
-    url = f'"{request.base}{request.path}"'
-    if request.path_params:
-        url = "f" + url
-    arguments = [url]
-    params = [f'"{n}": {_literal(v)}' for n, v in request.query.items()]
+        names[name] = values.get(("path", name)) or prelude.name(name)
+        if ("path", name) not in values:
+            assignments.append(f"{names[name]} = {_literal(value)}")
+    path = _PARAM.sub(lambda m: f"{{{names.get(m.group(1), m.group(1))}}}", request.path)
+    url = f'"{request.base}{path}"'
+    arguments = [f"f{url}" if names else url]
+
+    chained = {name: _Code(v) for (where, name), v in values.items() if where == "query"}
+    params = [f'"{n}": {_literal(v)}' for n, v in (request.query | chained).items()]
     params += [f'"{n}": os.environ["{v}"]' for n, v in request.key_query.items()]
     if params:
         arguments.append("params={" + ", ".join(params) + "}")
+    headers = [f'"{n}": {_literal(v)}' for n, v in request.replay.items()]
+    read = {name: v for (where, name), v in values.items() if where == "header"}
     named = request.key_headers | request.headers
-    headers = [f'"{n}": os.environ["{v}"]' for n, v in named.items()]
+    headers += [f'"{n}": {read.get(n) or f'os.environ["{v}"]'}' for n, v in named.items()]
     if request.bearer:
         headers.insert(0, '"Authorization": f"Bearer {os.environ[\'TOKEN\']}"')
     if headers:
@@ -229,7 +310,21 @@ def _python(request: _Request) -> str:
         arguments.append("cookies={" + cookies + "}")
     if request.basic:
         arguments.append('auth=(os.environ["USERNAME"], os.environ["PASSWORD"])')
-    arguments += _python_body(request)
+    body = request.body
+    if isinstance(body, dict):
+        fields = {name: _Code(v) for (where, name), v in values.items() if where == "body"}
+        body = cast(Json, body) | {k: v for k, v in fields.items() if k in cast(Json, body)}
+    return assignments, arguments + _python_body(body, request.body_mime)
+
+
+def _python(request: _Request, report: Json) -> str:
+    prelude = _Prelude(report)
+    values = prelude.values_for(request.endpoint)
+    assignments, arguments = _arguments(request, values, prelude)
+    lines: list[str] = []
+    before = [*prelude.lines, *assignments]
+    if before:
+        lines += before if before[-1].startswith("#") else [*before, ""]
     method = request.method.lower()
     if request.streams:
         lines.append(f'with httpx.stream("{request.method}", {_join(arguments)}) as response:')
@@ -240,20 +335,22 @@ def _python(request: _Request) -> str:
             lines[-1] = f'response = httpx.request("{request.method}", {_join(arguments)})'
         lines.append("response.raise_for_status()")
         lines.append("print(response.json())" if request.json_response else "print(response.text)")
-    return "\n".join(lines) + "\n"
+    text = "\n".join(lines) + "\n"
+    imports = "import os\n\nimport httpx\n\n" if "os.environ" in text else "import httpx\n\n"
+    return imports + text
 
 
-def _python_body(request: _Request) -> list[str]:
-    if request.body is None or request.body_mime is None:
+def _python_body(body: object, mime: str | None) -> list[str]:
+    if body is None or mime is None:
         return []
-    if request.body_mime.startswith("multipart/"):
-        fields = cast(Json, request.body)
+    if mime.startswith("multipart/"):
+        fields = cast(Json, body)
         data = {k: v for k, v in fields.items() if v != "<file>"}
         files = [f'"{k}": open("path/to/file", "rb")' for k, v in fields.items() if v == "<file>"]
         result = [f"data={_literal(data)}"] if data else []
         return [*result, "files={" + ", ".join(files) + "}"] if files else result
-    keyword = "data" if request.body_mime == "application/x-www-form-urlencoded" else "json"
-    return [f"{keyword}={_literal(request.body)}"]
+    keyword = "data" if mime == "application/x-www-form-urlencoded" else "json"
+    return [f"{keyword}={_literal(body)}"]
 
 
 def _python_socket(request: _Request) -> str:
@@ -281,6 +378,8 @@ def _join(arguments: list[str]) -> str:
 
 def _literal(value: object) -> str:
     """A Python literal with double quotes (JSON spells ``true``/``null`` differently)."""
+    if isinstance(value, _Code):
+        return str(value)
     if isinstance(value, dict):
         items = cast(Json, value).items()
         return "{" + ", ".join(f"{json.dumps(k)}: {_literal(v)}" for k, v in items) + "}"

@@ -7,7 +7,8 @@ import binascii
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import cast
 from urllib.parse import parse_qsl, urlsplit
@@ -17,6 +18,12 @@ from apiharvest.patterns import FileData
 
 _SOCKET_IO = re.compile(r"^4[0-9]*(?:/[^,]*,)?[0-9]*(?=\[)")  # '42["event",{...}]'
 _MAX_MESSAGES = 500  # per connection: enough to learn every message shape
+_ENOUGH_REQUESTS = 20  # below this, a capture without any cookie is unremarkable
+# Values a page hands to its scripts: <meta name="csrf-token" content="..."> and hidden inputs.
+_TAG = re.compile(r"<(meta|input)\b([^<>]*)>", re.IGNORECASE)
+_ATTRIBUTE = re.compile(r"""([a-zA-Z_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
+_MAX_PAGE_CHARS = 3_000_000
+_MIN_PAGE_VALUE = 8
 
 
 class HarError(ValueError):
@@ -60,6 +67,12 @@ class Exchange:
     messages: tuple[Message, ...] | None = None  # WebSocket frames
     protocol: str = "http"  # "http", "ws", "jsonp", "graphql" or "jsonrpc"
     operation: str | None = None  # GraphQL operation or JSON-RPC method
+    order: int = 0  # position in its capture
+    capture: int = 0  # which file, when several are merged
+    started: float | None = None  # seconds since the epoch
+    duration: float = 0.0  # seconds
+    set_cookies: tuple[tuple[str, str], ...] = ()
+    page_values: tuple[tuple[str, str, str], ...] = ()  # ("meta" | "input", name, value)
 
     @property
     def origin(self) -> str:
@@ -73,6 +86,23 @@ class Exchange:
 class Capture:
     exchanges: list[Exchange]
     skipped: int  # entries that could not be read (missing request/response, bad URL...)
+
+    @property
+    def without_credentials(self) -> bool:
+        """A Chromium export with no cookie or Authorization header anywhere.
+
+        Chrome's default "sanitized" export removes them, so authentication cannot be seen.
+        """
+        if len(self.exchanges) < _ENOUGH_REQUESTS:
+            return False
+        if not any(e.resource_type for e in self.exchanges):
+            return False
+        return not any(
+            "cookie" in e.request_headers
+            or "authorization" in e.request_headers
+            or "set-cookie" in e.response_headers
+            for e in self.exchanges
+        )
 
 
 def load_har(path: Path) -> Capture:
@@ -98,13 +128,23 @@ def parse_har(data: object) -> Capture:
         raise HarError("not a HAR file: missing log.entries")
     exchanges: list[Exchange] = []
     skipped = 0
-    for entry in cast(list[object], entries):
+    for order, entry in enumerate(cast(list[object], entries)):
         exchange = _parse_entry(entry)
         if exchange is None:
             skipped += 1
         else:
-            exchanges.append(exchange)
+            exchanges.append(replace(exchange, order=order))
     return Capture(exchanges, skipped)
+
+
+def merge(captures: list[Capture]) -> Capture:
+    """Several captures of one site: more calls seen means fewer guesses."""
+    exchanges = [
+        replace(exchange, capture=index)
+        for index, capture in enumerate(captures)
+        for exchange in capture.exchanges
+    ]
+    return Capture(exchanges, sum(c.skipped for c in captures))
 
 
 def _parse_entry(entry: object) -> Exchange | None:
@@ -134,10 +174,14 @@ def _parse_entry(entry: object) -> Exchange | None:
 
     content = _as_dict(response.get("content"))
     response_headers = _headers(response.get("headers"))
+    page_values: tuple[tuple[str, str, str], ...] = ()
     response_mime = _mime(
         _str_or_none(content.get("mimeType")) or response_headers.get("content-type")
     )
-    decoded = decode(_content_text(content), response_mime)
+    text = _content_text(content)
+    decoded = decode(text, response_mime)
+    if decoded is None and text is not None and response_mime == "text/html":
+        page_values = _page_values(text)
     raw = _as_dict(entry)
     events = _event_messages(raw.get("_eventSourceMessages"))
     response_body = Body(decoded.value) if decoded is not None else None
@@ -170,7 +214,61 @@ def _parse_entry(entry: object) -> Exchange | None:
         resource_type=_str_or_none(raw.get("_resourceType")),
         messages=messages,
         protocol=protocol,
+        started=_started(raw.get("startedDateTime")),
+        duration=_seconds(raw.get("time")),
+        set_cookies=_set_cookies(response),
+        page_values=page_values,
     )
+
+
+def _started(value: object) -> float | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def _seconds(milliseconds: object) -> float:
+    if isinstance(milliseconds, (int, float)) and milliseconds > 0:
+        return milliseconds / 1000
+    return 0.0
+
+
+def _set_cookies(response: dict[str, object]) -> tuple[tuple[str, str], ...]:
+    """Every cookie a response sets (there can be several ``Set-Cookie`` headers)."""
+    found: dict[str, str] = {}
+    for item in map(_as_dict, _as_list(response.get("headers"))):
+        name, value = item.get("name"), item.get("value")
+        if isinstance(name, str) and isinstance(value, str) and name.lower() == "set-cookie":
+            for line in value.split("\n"):
+                cookie, separator, content = line.split(";", 1)[0].partition("=")
+                if separator:
+                    found[cookie.strip()] = content.strip()
+    for item in map(_as_dict, _as_list(response.get("cookies"))):
+        name, value = item.get("name"), item.get("value")
+        if isinstance(name, str) and isinstance(value, str):
+            found.setdefault(name, value)
+    return tuple(found.items())
+
+
+def _page_values(html: str) -> tuple[tuple[str, str, str], ...]:
+    result: list[tuple[str, str, str]] = []
+    for tag in _TAG.finditer(html[:_MAX_PAGE_CHARS]):
+        attributes = {
+            name.lower(): double or single
+            for name, double, single in _ATTRIBUTE.findall(tag.group(2))
+        }
+        if tag.group(1).lower() == "meta":
+            kind, key, value = "meta", attributes.get("name"), attributes.get("content")
+        elif attributes.get("type", "").lower() == "hidden":
+            kind, key, value = "input", attributes.get("name"), attributes.get("value")
+        else:
+            continue
+        if key and value and len(value) >= _MIN_PAGE_VALUE:
+            result.append((kind, key, value))
+    return tuple(result)
 
 
 def _keeps_mime(mime: str | None) -> bool:

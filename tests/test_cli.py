@@ -196,3 +196,16 @@ def test_explore_opens_the_explorer(monkeypatch: pytest.MonkeyPatch) -> None:
     result = invoke("explore", "examples/jsonplaceholder.har", "--no-animate")
     assert result.exit_code == 0, result.output
     assert opened == [(13, False)]
+
+
+@pytest.mark.parametrize(("headers", "warned"), [({}, True), ({"Cookie": "s=1"}, False)])
+def test_sanitized_chrome_export_is_reported(
+    tmp_path: Path, headers: dict[str, str], warned: bool
+) -> None:
+    calls = [entry("GET", f"https://api.s.test/items/{i}", headers=headers, response={"id": i})
+             for i in range(25)]  # fmt: skip
+    for call in calls:
+        call["_resourceType"] = "fetch"
+    result = invoke("inspect", str(write_har(tmp_path / "c.har", *calls)))
+    assert result.exit_code == 0, result.output
+    assert ("cannot be detected" in " ".join((result.output + result.stderr).split())) is warned

@@ -24,6 +24,14 @@ _IGNORED_HEADERS = re.compile(
     r"x-newrelic-id|x-request-id|x-requested-with|x-real-ip|x-chrome-.*|x-goog-.*-bin)$"
 )
 _EXTRA_HEADERS = frozenset({"api-version", "accept-version"})
+_MIME_LIST = re.compile(r"^[\w.+*-]+/[\w.+*-]+(\s*[;,]\s*[\w.+*-]+(/[\w.+*-]+|=[\w.-]+)?)*$")
+_ORIGIN = re.compile(r"^https?://[\w.-]+(:\d+)?")
+_CONSTANTS = frozenset({"true", "false", "1", "0", "xmlhttprequest", "fetch", "json"})
+_BROWSER_ONLY = frozenset({
+    "accept-encoding", "accept-language", "authorization", "cache-control", "connection",
+    "content-length", "cookie", "dnt", "host", "pragma", "priority", "te",
+    "upgrade-insecure-requests", "user-agent",
+})  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +64,38 @@ class RequestAuth:
     schemes: list[AuthScheme] = field(default_factory=list[AuthScheme])
     secret_query: set[str] = field(default_factory=set[str])  # query params that carry secrets
     header_params: list[str] = field(default_factory=list[str])  # custom, non-secret headers
+
+
+def replay_headers(exchange: Exchange) -> dict[str, str]:
+    """Headers a client should send back, limited to values that cannot hold data.
+
+    Sites often answer HTML instead of JSON without ``Accept`` or ``X-Requested-With``.
+    """
+    result: dict[str, str] = {}
+    for name, value in exchange.request_headers.items():
+        replayed = _replayed(name, value, exchange.request_body is not None)
+        if replayed is not None:
+            result[replayed[0]] = replayed[1]
+    return result
+
+
+def _replayed(name: str, value: str, has_body: bool) -> tuple[str, str] | None:
+    if name == "accept":
+        useful = value != "*/*" and len(value) <= 200 and _MIME_LIST.match(value)
+        return ("Accept", value) if useful else None
+    if name == "x-requested-with":
+        return ("X-Requested-With", value) if value == "XMLHttpRequest" else None
+    if name == "content-type":
+        plain = has_body and value.lower().startswith("text/plain")
+        return ("Content-Type", "text/plain;charset=UTF-8") if plain else None
+    if name in ("origin", "referer"):
+        found = _ORIGIN.match(value)  # the site, never the page: paths can hold data
+        if found is None:
+            return None
+        return (name.title(), found.group() + ("/" if name == "referer" else ""))
+    if name in _BROWSER_ONLY or name.startswith(("sec-", ":")) or _SECRET_NAME.search(name):
+        return None
+    return (name, value) if value.lower() in _CONSTANTS else None
 
 
 def analyze(exchange: Exchange) -> RequestAuth:

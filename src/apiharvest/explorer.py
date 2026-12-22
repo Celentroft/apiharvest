@@ -22,6 +22,7 @@ from textual.widgets.option_list import Option
 from textual.widgets.tree import TreeNode
 
 from apiharvest import __version__, ui
+from apiharvest.emit.chains import chains, key_of, sequence
 from apiharvest.emit.report import returns_label
 from apiharvest.emit.snippets import example, snippet
 
@@ -211,6 +212,7 @@ class Explorer(App[None]):
         Binding("2", "tab('request')", "request"),
         Binding("3", "tab('code')", "code"),
         Binding("4", "tab('spec')", "spec"),
+        Binding("5", "tab('flow')", "flow"),
         Binding("l", "language", "python/curl"),
         Binding("c", "copy", "copy"),
         Binding("q", "quit", "quit"),
@@ -264,6 +266,8 @@ class Explorer(App[None]):
                         yield Static(id="code-view")
                     with TabPane("4 Spec", id="spec"), VerticalScroll():
                         yield Static(id="spec-view")
+                    with TabPane("5 Flow", id="flow"), VerticalScroll():
+                        yield Static(id="flow-view")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -281,9 +285,15 @@ class Explorer(App[None]):
             self.push_screen(Splash(self._steps()), self._enter)
         else:
             self._fill(self._visible)
+            self._warn()
+
+    def _warn(self) -> None:
+        if cast(Json, self._report["summary"]).get("withoutCredentials"):
+            self.notify(ui.NO_CREDENTIALS, title="auth not visible", severity="warning", timeout=12)
 
     def _enter(self, _: None = None) -> None:
         """After the splash: counters run and routes drop in a few at a time."""
+        self._warn()
         self.query_one(Stats).start()
         step = max(1, len(self._endpoints) // 18)
         self._reveal_timer = self.set_interval(_FRAME_SECONDS, lambda: self._reveal(step))
@@ -347,12 +357,14 @@ class Explorer(App[None]):
         row.append_text(ui.path_text(fit_path(str(endpoint["path"]), self._path_width())))
         if endpoint["security"]:
             row.append(f" {ui.g().kept}", style=ui.WARN)  # needs authentication
+        if endpoint["needs"]:
+            row.append(f" {ui.g().back}", style=ui.ACCENT)  # takes a value from elsewhere
         return row
 
     def _path_width(self) -> int:
         """Room left for a path in a list row, next to the badge and the auth dot."""
         width = self.query_one("#endpoints", OptionList).scrollable_content_region.width
-        return max(width - 11, 12) if width else 48
+        return max(width - 13, 12) if width else 46
 
     def on_resize(self) -> None:
         if self._shown or not self._animate:
@@ -375,6 +387,7 @@ class Explorer(App[None]):
         self._request(endpoint)
         self._code(endpoint)
         self._spec(endpoint)
+        self._flow(endpoint)
         if self._animate:
             tabs = self.query_one("#tabs", TabbedContent)
             tabs.styles.opacity = 0.0
@@ -409,6 +422,12 @@ class Explorer(App[None]):
             counted = f"{endpoint['events']} events"
         if counted:
             chips.append(f" {counted} ", style=f"{ui.MUTED} on #1a212b")
+        before = len(sequence(endpoint, self._endpoints))
+        if before:
+            calls_first = f" needs {before} call{'s' * (before != 1)} first "
+            chips.append(calls_first, style=f"{ui.GOOD} on #12261a")
+        elif endpoint["needs"]:
+            chips.append(" needs a page token ", style=f"{ui.GOOD} on #12261a")
         lines = [first, second]
         if chips:
             lines.append(chips)
@@ -522,6 +541,47 @@ class Explorer(App[None]):
         text = yaml.safe_dump(operation, sort_keys=False, width=100)
         self.query_one("#spec-view", Static).update(_highlight(text, "yaml"))
 
+    def _flow(self, endpoint: Json) -> None:
+        """What to call before this endpoint, and what its own answer is good for."""
+        steps = [*sequence(endpoint, self._endpoints), endpoint]
+        numbers = {key_of(e): n for n, e in enumerate(steps, 1)}
+        text = Text("\n  TO CALL IT\n", style=f"bold {ui.ACCENT}")
+        if len(steps) == 1 and not endpoint["needs"]:
+            text.append("\n  call it directly: no value comes from another response\n", ui.MUTED)
+        else:
+            for number, step in enumerate(steps, 1):
+                text.append(f"\n  {number:>2}  ", style=f"bold {ui.STRONG}")
+                text.append_text(ui.route_text(key_of(step)))
+                if step is endpoint:
+                    text.append("   you are here", style=f"bold {ui.ACCENT}")
+                text.append("\n")
+                for need in cast(list[Json], step["needs"]):
+                    text.append(f"        {need['name']}", style=f"bold {ui.PARAM}")
+                    text.append(f"  {ui.g().back}  ", style=ui.MUTED)
+                    text.append(str(need["take"]), style=ui.TYPE)
+                    number_of = numbers.get(str(need["operation"]))
+                    if number_of:
+                        text.append(f"  of step {number_of}\n", style=ui.MUTED)
+                    else:
+                        text.append("  of ", style=ui.MUTED)
+                        text.append_text(ui.source_text(str(need["from"])))
+                        text.append("\n")
+
+        key = key_of(endpoint)
+        feeds = [c for c in chains(self._endpoints) if c.source == key]
+        if feeds:
+            text.append("\n  WHAT IT FEEDS\n", style=f"bold {ui.ACCENT}")
+            for chain in feeds:
+                text.append(f"\n  {chain.take}\n", style=ui.TYPE)
+                for position, (name, consumer) in enumerate(chain.into):
+                    last = position == len(chain.into) - 1
+                    branch = ui.g().corner if last else ui.g().tee
+                    text.append(f"    {branch}{ui.g().arrow} ", style=ui.FAINT)
+                    text.append(f"{name}  ", style=f"bold {ui.PARAM}")
+                    text.append_text(ui.route_text(consumer))
+                    text.append("\n")
+        self.query_one("#flow-view", Static).update(text)
+
     # -- actions -----------------------------------------------------------------------
 
     def action_search(self) -> None:
@@ -571,7 +631,7 @@ class Explorer(App[None]):
                 yaml.safe_dump(json.loads(json.dumps(self._operation(endpoint))), sort_keys=False),
                 "spec",
             )
-        elif active == "code":
+        elif active in ("code", "flow"):
             text, what = self._snippet(), f"{self._language} snippet"
         else:
             text, what = f"{endpoint['method']} {endpoint['path']}", "route"

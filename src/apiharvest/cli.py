@@ -1,4 +1,4 @@
-"""Command line: ``explore``, ``inspect``, ``show``, ``spec`` and ``report``."""
+"""Command line: ``explore``, ``inspect``, ``show``, ``sdk``, ``spec`` and ``report``."""
 
 from __future__ import annotations
 
@@ -18,10 +18,11 @@ from rich.console import Console, RenderableType
 from apiharvest import __version__, ui
 from apiharvest.emit.openapi import dump, to_openapi
 from apiharvest.emit.report import CaptureInfo, build_report, render
+from apiharvest.emit.sdk import to_sdk
 from apiharvest.infer.paths import DEFAULT_THRESHOLD, split_path
 from apiharvest.infer.schema import InferOptions
 from apiharvest.ingest.filter import Selection, choose
-from apiharvest.ingest.har import Capture, HarError, load_har
+from apiharvest.ingest.har import Capture, Exchange, HarError, load_har, merge
 from apiharvest.model import ApiModel, build_model
 
 app = typer.Typer(
@@ -48,7 +49,12 @@ class ReportFormat(StrEnum):
 
 
 CaptureArg = Annotated[
-    Path, typer.Argument(help="HAR file exported from DevTools, Charles, Proxyman or mitmproxy.")
+    list[Path],
+    typer.Argument(
+        metavar="CAPTURE...",
+        help="HAR files from DevTools, Charles, Proxyman or mitmproxy. Several captures of the"
+        " same site are merged.",
+    ),
 ]
 HostOpt = Annotated[
     list[str] | None,
@@ -98,7 +104,7 @@ state = _State()
 
 @dataclass(frozen=True, slots=True)
 class Analysis:
-    path: Path
+    name: str
     capture: Capture
     selection: Selection
     model: ApiModel
@@ -110,10 +116,11 @@ class Analysis:
         """The OpenAPI document and the report made from it."""
         document = to_openapi(self.model, options=InferOptions(enums=enums))
         info = CaptureInfo(
-            name=self.path.name,
+            name=self.name,
             requests=len(self.capture.exchanges),
             skipped=self.capture.skipped,
             other_hosts=tuple(self.selection.others),
+            without_credentials=self.capture.without_credentials,
         )
         return document, build_report(self.model, document, info)
 
@@ -187,7 +194,7 @@ def inspect(
     svg: SvgOpt = None,
 ) -> None:
     """Overview of a capture: hosts, endpoints, statuses, return types."""
-    if not state.quiet and capture.is_file():
+    if not state.quiet and all(path.is_file() for path in capture):
         out.print(ui.header(out.width))
     with _pipeline() as pipe:
         analysis = _analyze(pipe, capture, host, all_hosts, template, param_threshold)
@@ -200,11 +207,13 @@ def inspect(
     tip = prefix_tip(analysis.model.paths) if not template else None
 
     def view() -> list[RenderableType]:
+        linked = ui.chains_block(endpoints)
         return [
             ui.summary_panel(report),
             ui.hosts_block(total, analysis.selection.api_per_host, analysis.selection.hosts),
             ui.endpoints_block(endpoints),
-            ui.next_steps(capture.name, analysis.model.operations[0].key, tip),
+            *([linked] if linked else []),
+            ui.next_steps([p.name for p in capture], analysis.model.operations[0].key, tip),
         ]
 
     for renderable in view():
@@ -212,7 +221,7 @@ def inspect(
     if svg is not None:
         with ui.glyph_set(ui.FANCY):
             frames = [ui.header(), pipe.renderable(), *view()]
-        _save_svg(frames, svg, f"apiharvest inspect {capture.name}")
+        _save_svg(frames, svg, f"apiharvest inspect {analysis.name}")
 
 
 @app.command()
@@ -257,7 +266,35 @@ def show(
     if svg is not None:
         with ui.glyph_set(ui.FANCY):
             frames = [pipe.renderable(), *view()]
-        _save_svg(frames, svg, f"apiharvest show {capture.name}")
+        _save_svg(frames, svg, f"apiharvest show {analysis.name}")
+
+
+@app.command()
+def sdk(
+    capture: CaptureArg,
+    output: OutputOpt = None,
+    host: HostOpt = None,
+    all_hosts: AllHostsOpt = False,
+    template: TemplateOpt = None,
+    param_threshold: ThresholdOpt = DEFAULT_THRESHOLD,
+    enums: EnumsOpt = True,
+) -> None:
+    """Write a Python client that runs: one method per endpoint, call chains wired.
+
+    The client needs httpx and Python 3.11+. It holds no value from the capture.
+    """
+    with _pipeline() as pipe:
+        analysis = _analyze(pipe, capture, host, all_hosts, template, param_threshold)
+        source = pipe.run(
+            "client",
+            "writing the Python client",
+            lambda: to_sdk(analysis.report(enums=enums)),
+            lambda s: f"{s.count(chr(10)):,} lines of Python",
+        )
+    _note_hosts(analysis)
+    _emit(source, output)
+    if output and not state.quiet:
+        err.print(ui.success(f"client {ui.g().arrow} {output}  (pip install httpx)"))
 
 
 @app.command()
@@ -377,9 +414,9 @@ def _describe(report: dict[str, object]) -> str:
     return f"{len(cast(dict[str, object], report['schemas']))} schemas, {auth}"
 
 
-def _size(path: Path) -> str:
+def _size(paths: list[Path]) -> str:
     try:
-        size = path.stat().st_size
+        size = sum(path.stat().st_size for path in paths)
     except OSError:
         return "?"
     return f"{size / 1024:,.0f} KB" if size < 1024**2 else f"{size / 1024**2:,.1f} MB"
@@ -387,17 +424,19 @@ def _size(path: Path) -> str:
 
 def _analyze(
     pipe: ui.Pipeline,
-    capture: Path,
+    captures: list[Path],
     hosts: list[str] | None,
     all_hosts: bool,
     templates: list[str] | None,
     threshold: int,
 ) -> Analysis:
+    more = f" + {len(captures) - 1} more" if len(captures) > 1 else ""
+    name = captures[0].name + more
     loaded = pipe.run(
         "read",
-        f"reading {capture.name}",
-        lambda: _load(capture),
-        lambda c: f"{len(c.exchanges):,} requests, {_size(capture)}",
+        f"reading {name}",
+        lambda: _load(captures),
+        lambda c: f"{len(c.exchanges):,} requests, {_size(captures)}",
     )
     selection = pipe.run(
         "filter",
@@ -408,27 +447,36 @@ def _analyze(
     if not selection.exchanges:
         hint = " matching --host" if hosts else ""
         _fail(
-            f"no API calls{hint} in {capture.name} ({len(loaded.exchanges)} requests).\n"
+            f"no API calls{hint} in {name} ({len(loaded.exchanges)} requests).\n"
             "apiharvest keeps fetch/XHR calls and requests with JSON or form bodies. "
             "Was the site server-rendered, or DevTools opened after the page loaded?"
         )
     model = pipe.run(
         "routes",
         "templating routes",
-        lambda: _build(selection, threshold, templates),
+        lambda: _build(selection, loaded.exchanges, threshold, templates),
         lambda m: f"{len(m.operations)} endpoints on {len(m.paths)} paths",
     )
-    return Analysis(capture, loaded, selection, model)
+    return Analysis(name, loaded, selection, model)
 
 
-def _build(selection: Selection, threshold: int, templates: list[str] | None) -> ApiModel:
+def _build(
+    selection: Selection, context: list[Exchange], threshold: int, templates: list[str] | None
+) -> ApiModel:
     try:
-        return build_model(selection.exchanges, threshold=threshold, templates=templates or [])
+        return build_model(
+            selection.exchanges,
+            threshold=threshold,
+            templates=templates or [],
+            context=context,
+        )
     except ValueError as exc:
         _fail(str(exc), code=2)
 
 
 def _note_hosts(analysis: Analysis) -> None:
+    if analysis.capture.without_credentials and not state.quiet:
+        err.print(ui.note(ui.NO_CREDENTIALS))
     others = analysis.selection.others
     if others and not state.quiet:
         listed = ", ".join(others[:4]) + (f" {ui.g().more}" if len(others) > 4 else "")
@@ -449,11 +497,12 @@ def _save_svg(frames: list[RenderableType], path: Path, title: str) -> None:
         err.print(ui.success(f"view saved {ui.g().arrow} {path}"))
 
 
-def _load(capture: Path) -> Capture:
+def _load(captures: list[Path]) -> Capture:
     try:
-        return load_har(capture)
+        loaded = [load_har(path) for path in captures]
     except HarError as exc:
         _fail(str(exc))
+    return loaded[0] if len(loaded) == 1 else merge(loaded)
 
 
 def _fail(message: str, code: int = 1) -> NoReturn:

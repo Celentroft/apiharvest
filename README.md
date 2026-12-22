@@ -6,8 +6,9 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/Celentroft/apiharvest/blob/main/LICENSE)
 
 **Reverse-engineer any web API from your browser's network tab.**
-Export a HAR from DevTools and get the routes, typed schemas, auth and pagination, as an
-OpenAPI 3.1 spec or a readable report. Typed Python SDKs are next.
+Export a HAR from DevTools and get the routes, typed schemas, auth, pagination and **call
+chains**, as a **Python client that runs**, an OpenAPI 3.1 spec or a readable report.
+Offline and deterministic: no LLM, nothing leaves your machine.
 
 <!-- Demo video (motion design) goes here. -->
 
@@ -17,6 +18,7 @@ OpenAPI 3.1 spec or a readable report. Typed Python SDKs are next.
 $ apiharvest explore capture.har          # full-screen browser for the whole API
 $ apiharvest inspect capture.har          # colourful overview in the terminal
 $ apiharvest show capture.har "GET /users/{user_id}"   # schemas as trees
+$ apiharvest sdk capture.har -o client.py # a Python client that runs
 $ apiharvest spec capture.har -o openapi.yaml
 $ apiharvest report capture.har -f md -o API.md
 ```
@@ -27,6 +29,38 @@ Reversing an undocumented API usually means hours in DevTools, copying URLs by h
 guessing which fields are optional. Then you end up with a throwaway script, no docs and no types.
 
 apiharvest reads what your browser already recorded and works it out.
+
+## From capture to working client
+
+Knowing the routes is not enough to call them. `GET /users/{user_id}/todos` needs a `user_id`,
+a write needs the CSRF token of the page, everything needs the bearer token that a login gave.
+apiharvest traces where each value was read, and writes a client that reads it the same way.
+
+```console
+apiharvest sdk capture.har -o client.py
+pip install httpx
+```
+
+```python
+from client import Client
+
+with Client() as api:
+    api.list_user_todos()  # calls list_users() first and takes [0].id
+    api.get_post(7)  # or pass your own
+```
+
+- One method per endpoint, `TypedDict` types for every schema, `httpx` as the only dependency.
+  Where pagination was observed, `iter_<name>()` walks every page.
+- Ids are read from the endpoint that listed them. CSRF tokens and nonces are read from the
+  page, header or cookie that carried them. A login keeps its token for later calls.
+- **A write never picks its own target**: `delete_post()` without an id is an error, not the
+  first post of the list.
+- Headers the site checks (`Accept`, `X-Requested-With`, `Origin`, …) are sent back.
+
+The same chains show up in `inspect`, in `show`, in the explorer (tab `5 Flow`), in the code
+snippets, and in the spec as OpenAPI `links`.
+
+![A snippet that reads the id it needs first](https://raw.githubusercontent.com/Celentroft/apiharvest/main/docs/flow.svg)
 
 ### What it understands
 
@@ -99,13 +133,17 @@ Python 3.12 or newer.
 1. Open DevTools (F12) and go to **Network**. Tick **Preserve log**, then use the site normally.
 2. Click the **Export HAR** icon (the down arrow), or right-click a request and choose
    **Save all as HAR**.
-3. Run:
+   To have authentication detected, first enable **Allow to generate HAR with sensitive
+   data** (DevTools settings, Network) and export with sensitive data. Keep that file private.
+3. Run. Every command takes several captures of the same site and merges them: the more
+   calls it sees, the less it has to guess.
 
 | Command | What you get |
 |---|---|
 | `apiharvest explore capture.har` | Full-screen explorer (see below) |
 | `apiharvest inspect capture.har` | Summary panel, hosts, every endpoint with statuses, return types, auth and paging notes |
 | `apiharvest show capture.har users` | Details of matching endpoints: parameters, body and responses as schema trees |
+| `apiharvest sdk a.har b.har -o client.py` | Python client: types, methods, chains, pagination |
 | `apiharvest spec capture.har -o openapi.yaml` | OpenAPI 3.1 (`.json` extension or `-f json` for JSON) |
 | `apiharvest report capture.har -f FORMAT` | `text`, `markdown`/`md`, `json`, or `ndjson` (one endpoint per line, for `jq`) |
 
@@ -113,19 +151,19 @@ Python 3.12 or newer.
 
 `apiharvest explore capture.har` opens the whole API in your terminal: endpoints grouped on
 the left; on the right, the response tree with an example body, the request, ready-to-edit
-**Python (httpx) or curl code**, and the OpenAPI fragment.
+**Python (httpx) or curl code**, the OpenAPI fragment, and what to call first.
 
 | Key | Action |
 |---|---|
 | `↑` `↓` or `j` `k` | Move between endpoints |
 | `/` | Search by method, path, type or auth (`Esc` leaves) |
-| `1` to `4` | Response, request, code, spec |
+| `1` to `5` | Response, request, code, spec, flow |
 | `l` | Switch between Python and curl |
 | `c` | Copy the code, spec or route (needs a terminal with clipboard support) |
 | `q` | Quit |
 
 Code and examples use placeholders built from types, with secrets read from environment
-variables. `--no-animate` skips the opening animation.
+variables. When a value comes from another endpoint, a `GET` snippet calls that one first. `--no-animate` skips the opening animation.
 
 Common options:
 
@@ -177,25 +215,36 @@ so `spec` and `report` output can be piped safely.
 HAR ─► ingest (parse, decode, filter, pick host) ─► infer (route trie, schema merge, auth, paging)
                                                          │
                                                       ApiModel ─► OpenAPI 3.1 ─► report (text · md · json · ndjson)
-                                                         └──────► terminal UI (rich, textual)
-                                                         └──────► SDK (v0.2)
+                                                                                    ├──► Python client
+                                                                                    └──► terminal UI (rich, textual)
 ```
 
 - **Routes**: per host, every path goes into a trie. Bottom-up, children that look like
   identifiers fold into one parameter node and their subtrees merge. Plain words fold when
   enough siblings share a structure, with names ignored. Parameter names come from the
   preceding segment (`categories` gives `{category_id}`).
+- **Chains**: responses are walked in time order. A request value found in an earlier answer
+  is linked to it. A value sent before any answer held it is the client's own, not a chain.
+  Short values (`1`, `en`) also need the names to agree (`post_id` and the `id` of `/posts`).
 - **Schemas**: a `Shape` accumulates every value seen at one position: types, key presence,
   formats, bounded string counts, and sub-shapes per union tag. Shapes merge, so the result
   doesn't depend on request order.
 
 ## Privacy
 
-No captured values, header values or bodies are ever written. Path segments and object keys
+No captured ids, tokens, cookies or bodies are ever written. Path segments and object keys
 that hold data (ids, emails, tokens, paths) are templated, and uploaded file names and
-contents are dropped. GraphQL operation names and JSON-RPC method names do appear. The only observed strings that can
-appear are enum values and union tags, and only when they look like vocabulary (letters,
-no digits, not id- or token-shaped). Use `--no-enums` to remove those too.
+contents are dropped. Chains are compared in memory: only the places are kept.
+
+Some observed strings are application code or vocabulary, and do appear:
+
+- GraphQL operation names and JSON-RPC method names;
+- enum values and union tags that look like words (letters, no digits, not id- or token-shaped);
+- GraphQL query documents, when no string, long number or id is written into them;
+- constant request headers (`Accept`, `X-Requested-With: XMLHttpRequest`) and the site's origin.
+
+`--no-enums` removes enum values, union tags and GraphQL documents. Read a generated file
+before you share it.
 
 ## Responsible use
 
@@ -207,7 +256,7 @@ HAR files contain your cookies and tokens: never share or commit raw captures
 ## Roadmap
 
 - [x] HAR to OpenAPI 3.1, reports, terminal UI, auth and pagination detection
-- [ ] `apiharvest sdk`: typed Python client (Pydantic models + httpx)
+- [x] `apiharvest sdk`: typed Python client with call chains; several captures merged
 - [x] GraphQL, JSON-RPC, WebSocket, event streams; full-screen explorer and code snippets
 - [ ] Generated tests from captured responses
 - [ ] `apiharvest drift`: compare a new capture against a spec, fail CI on breaking changes

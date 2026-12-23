@@ -42,6 +42,8 @@ A client that stays alive, and a recording you can watch.
 - `--svg` creates the folder it writes to.
 - `record` no longer stops with `PermissionError` on Windows when it looks for the browser's
   port at the moment the browser writes it.
+- Messages sent to a log or a pipe stay on one line: paths and commands are no longer cut at
+  80 columns.
 
 ## [0.3.0] - 2026-12-22
 

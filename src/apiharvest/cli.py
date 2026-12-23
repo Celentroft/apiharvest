@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 import typer
 from rich.console import Console, RenderableType
+from rich.text import Text
 
 from apiharvest import __version__, ui
 from apiharvest.diff import compare
@@ -348,9 +349,9 @@ def sdk(
     _note_hosts(analysis)
     _emit(source, output)
     if output and not state.quiet:
-        err.print(ui.success(f"client {ui.g().arrow} {output}  (pip install httpx)"))
+        _say(ui.success(f"client {ui.g().arrow} {output}  (pip install httpx)"))
         if before:
-            err.print(ui.note(_names_change(before, kept_names(source))))
+            _say(ui.note(_names_change(before, kept_names(source))))
 
 
 def _names_of(path: Path) -> dict[str, str]:
@@ -361,7 +362,7 @@ def _names_of(path: Path) -> dict[str, str]:
     except FileNotFoundError:
         return {}
     except (OSError, SyntaxError, ValueError):
-        err.print(ui.note(f"cannot read the method names of {path}: writing new ones"))
+        _say(ui.note(f"cannot read the method names of {path}: writing new ones"))
         return {}
 
 
@@ -416,7 +417,7 @@ def spec(
     components = cast(dict[str, dict[str, object]], document.get("components", {}))
     if not state.quiet:
         g = ui.g()
-        err.print(
+        _say(
             ui.success(
                 f"{len(model.operations)} operations {g.sep} {len(model.paths)} paths {g.sep} "
                 f"{len(components.get('schemas', {}))} schemas {g.sep} "
@@ -454,7 +455,7 @@ def report(
     _note_hosts(analysis)
     _emit(text, output)
     if output and not state.quiet:
-        err.print(ui.success(f"{name} report {ui.g().arrow} {output}"))
+        _say(ui.success(f"{name} report {ui.g().arrow} {output}"))
 
 
 @app.command()
@@ -488,7 +489,7 @@ def record(
             _keep_out_of_git(path.parent)
         return str(path)
 
-    err.print(
+    _say(
         ui.note(
             "a separate browser window opens, with an empty profile. Sign in and use the site, "
             "then close the window."
@@ -534,11 +535,11 @@ def record(
         _fail(f"cannot write {path}: {exc.strerror or exc}")
     if not count:
         _fail("nothing was recorded")
-    err.print(ui.success(f"{count:,} requests {ui.g().arrow} {path}"))
-    err.print(ui.note("this file holds your session: do not share or commit it"))
+    _say(ui.success(f"{count:,} requests {ui.g().arrow} {path}"))
+    _say(ui.note("this file holds your session: do not share or commit it"))
     name = f'"{path}"' if " " in str(path) else str(path)
     for command in ("traffic", "inspect", "sdk", "verify"):
-        err.print(ui.hint(f"apiharvest {command} {name}"))
+        _say(ui.hint(f"apiharvest {command} {name}"))
 
 
 @app.command()
@@ -562,7 +563,7 @@ def login(
 
     address, host = _address(url)
     path = output or Path("captures") / f"{re.sub(r'[^\w.-]+', '_', host)}.session.json"
-    err.print(ui.note("sign in in the browser window, then close it."))
+    _say(ui.note("sign in in the browser window, then close it."))
     jar: list[dict[str, object]] = []
 
     def keep(cookies: list[dict[str, object]]) -> None:
@@ -581,11 +582,11 @@ def login(
         _fail(str(exc))
     except OSError as exc:
         _fail(f"cannot write {path}: {exc.strerror or exc}")
-    err.print(ui.success(f"session {ui.g().arrow} {path}"))
-    err.print(ui.note("this file is your session: do not share or commit it"))
+    _say(ui.success(f"session {ui.g().arrow} {path}"))
+    _say(ui.note("this file is your session: do not share or commit it"))
     name = f'"{path}"' if " " in str(path) else str(path)
-    err.print(ui.hint(f"Client(session_file={str(path.as_posix())!r})"))
-    err.print(ui.hint(f"apiharvest verify capture.har --session-file {name}"))
+    _say(ui.hint(f"Client(session_file={str(path.as_posix())!r})"))
+    _say(ui.hint(f"apiharvest verify capture.har --session-file {name}"))
 
 
 @app.command()
@@ -652,7 +653,7 @@ def verify(
         signed = "after signing in"
         writes = "The sign-in is the only write sent."
     if not (yes and state.quiet):
-        err.print(
+        _say(
             ui.note(
                 f"{min(len(reads), limit)} GET requests (plus those that fetch ids) to {target}, "
                 f"{signed}. {writes}"
@@ -743,7 +744,7 @@ def mcp(
     server = Server(tools_of(report), client, allow_writes=allow_writes)
     if not state.quiet:
         hidden = f"; {server.hidden} more with --allow-writes" if server.hidden else ""
-        err.print(ui.note(f"{len(server.tools)} tools over MCP{hidden}. Ctrl+C stops."))
+        _say(ui.note(f"{len(server.tools)} tools over MCP{hidden}. Ctrl+C stops."))
     with contextlib.suppress(KeyboardInterrupt):
         server.serve((line.decode("utf-8", "replace") for line in sys.stdin.buffer), _send_line)
 
@@ -938,11 +939,11 @@ def _build(
 
 def _note_hosts(analysis: Analysis) -> None:
     if analysis.capture.without_credentials and not state.quiet:
-        err.print(ui.note(ui.NO_CREDENTIALS))
+        _say(ui.note(ui.NO_CREDENTIALS))
     others = analysis.selection.others
     if others and not state.quiet:
         listed = ", ".join(others[:4]) + (f" {ui.g().more}" if len(others) > 4 else "")
-        err.print(
+        _say(
             ui.note(
                 f"modelling {', '.join(analysis.selection.hosts)}; API calls also seen on "
                 f"{listed}. Use --host or --all-hosts."
@@ -957,7 +958,7 @@ def _save_svg(frames: list[RenderableType], path: Path, title: str) -> None:
     except OSError as exc:
         _fail(f"cannot write {path}: {exc.strerror or exc}")
     if not state.quiet:
-        err.print(ui.success(f"view saved {ui.g().arrow} {path}"))
+        _say(ui.success(f"view saved {ui.g().arrow} {path}"))
 
 
 def _load(captures: list[Path]) -> Capture:
@@ -968,8 +969,13 @@ def _load(captures: list[Path]) -> Capture:
     return loaded[0] if len(loaded) == 1 else merge(loaded)
 
 
+def _say(line: Text) -> None:
+    """A message. In a log or a pipe it stays on one line: paths and commands are kept whole."""
+    err.print(line, soft_wrap=not err.is_terminal)
+
+
 def _fail(message: str, code: int = 1) -> NoReturn:
-    err.print(ui.error(message))
+    _say(ui.error(message))
     raise typer.Exit(code)
 
 

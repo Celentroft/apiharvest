@@ -88,7 +88,8 @@ def test_values_are_cut_masked_and_decoded() -> None:
     assert not is_secret("cookie lang", "en")
     assert is_secret("cookie anything", "a-long-session-value")
     assert mask("token", "abcdefghijklmnop") == "abcd•••• (16 chars)"
-    assert "hunter" not in mask("password", "hunter2-and-a-lot-more")
+    typed = "x" * 24
+    assert "x" not in mask("password", typed)  # not even its first letters
 
     encoded = base64.b64encode(json.dumps({"os": "Windows"}).encode()).decode()
     assert json.loads(decoded(encoded) or "") == {"os": "Windows"}

@@ -26,7 +26,7 @@ from tests.test_sessions import client_module
 
 runner = CliRunner()
 EMAIL = "tester@example.test"
-SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"  # the secret of RFC 6238's test vectors
+SECRET = base64.b32encode(b"1234567890" * 2).decode()  # the key of RFC 6238's test vectors
 
 
 def totp(at: float) -> str:

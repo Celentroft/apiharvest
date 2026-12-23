@@ -8,7 +8,7 @@ from apiharvest import ui
 from apiharvest.emit.openapi import to_openapi
 from apiharvest.emit.report import CaptureInfo, build_report
 from apiharvest.emit.snippets import example, snippet
-from apiharvest.explorer import Explorer, Splash, filter_endpoints, fit_path, grouped
+from apiharvest.explorer import Explorer, Splash, filter_endpoints, grouped
 from apiharvest.ingest.filter import select
 from apiharvest.ingest.har import parse_har
 from apiharvest.model import build_model
@@ -79,9 +79,9 @@ def test_filtering_and_grouping(built: tuple[Any, Any]) -> None:
 
 def test_long_paths_keep_both_ends() -> None:
     path = "/{owner}/{repo}/pull/{pull_id}/page_data/diffstat"
-    assert fit_path(path, 80) == path
-    assert fit_path(path, 36) == "/{owner}/…/page_data/diffstat"
-    assert len(fit_path(path, 14)) == 14
+    assert ui.fit_path(path, 80) == path
+    assert ui.fit_path(path, 36) == "/{owner}/…/page_data/diffstat"
+    assert len(ui.fit_path(path, 14)) == 14
 
 
 def test_explorer_browses_searches_and_switches(built: tuple[Any, Any]) -> None:

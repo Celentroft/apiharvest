@@ -160,7 +160,7 @@ def test_svg_export_of_inspect_and_show(capture: Path, tmp_path: Path) -> None:
     assert svg.startswith("<svg")
     assert "users" in svg
     assert "view saved" in result.stderr
-    detail = tmp_path / "detail.svg"
+    detail = tmp_path / "new folder" / "detail.svg"
     assert invoke("show", str(capture), "users", "--svg", str(detail)).exit_code == 0
     assert "Get&#160;user" in detail.read_text(encoding="utf-8")
 
@@ -179,23 +179,33 @@ def test_inspect_shows_banner_and_next_steps(capture: Path) -> None:
     assert "apiharvest spec capture.har -o openapi.yaml" in result.stdout
 
 
-def test_explore_needs_an_interactive_terminal() -> None:
-    result = invoke("explore", "examples/jsonplaceholder.har")
+@pytest.mark.parametrize("command", ["explore", "traffic"])
+def test_explore_needs_an_interactive_terminal(command: str) -> None:
+    result = invoke(command, "examples/jsonplaceholder.har")
     assert result.exit_code == 1
     assert "interactive terminal" in result.output + result.stderr
 
 
 def test_explore_opens_the_explorer(monkeypatch: pytest.MonkeyPatch) -> None:
-    opened: list[tuple[int, bool]] = []
+    opened: list[tuple[int, int, bool, bool]] = []
 
-    def fake(report: dict[str, list[object]], document: object, *, animate: bool) -> None:
-        opened.append((len(report["endpoints"]), animate))
+    def fake(
+        report: dict[str, list[object]],
+        document: object,
+        *,
+        calls: list[object],
+        traffic: bool,
+        animate: bool,
+    ) -> None:
+        opened.append((len(report["endpoints"]), len(calls), traffic, animate))
 
     monkeypatch.setattr("apiharvest.cli._interactive", lambda: True)
     monkeypatch.setattr("apiharvest.explorer.explore", fake)
     result = invoke("explore", "examples/jsonplaceholder.har", "--no-animate")
     assert result.exit_code == 0, result.output
-    assert opened == [(13, False)]
+    result = invoke("traffic", "examples/shop.har")
+    assert result.exit_code == 0, result.output
+    assert opened == [(13, 18, False, False), (9, 11, True, False)]
 
 
 @pytest.mark.parametrize(("headers", "warned"), [({}, True), ({"Cookie": "s=1"}, False)])

@@ -6,6 +6,7 @@ capture, a token from the page or the response that handed it out.
 
 from __future__ import annotations
 
+import ast
 import json
 import keyword
 import re
@@ -16,18 +17,23 @@ from urllib.parse import urlsplit
 
 from apiharvest import __version__
 from apiharvest.emit.chains import shapes_result
-from apiharvest.emit.sdk_runtime import RUNTIME
+from apiharvest.emit.sdk_runtime import ONE_TIME, RESUMES, RUNTIME, SESSION
+from apiharvest.emit.signin import code_field, second_step_field, sign_in_rank
 from apiharvest.emit.typesig import ref_name
 from apiharvest.infer.flow import ANY, ITEM
 from apiharvest.infer.paging import NESTED_CONTAINERS
+from apiharvest.ingest.filter import PASSWORD_FIELD
 from apiharvest.naming import snake
 
 type Json = dict[str, object]
 
 _RESERVED_TYPES = frozenset({
-    "Any", "Client", "Iterator", "Literal", "NotRequired", "TypedDict", "httpx", "quote", "re",
+    "Any", "Callable", "Client", "Concatenate", "Iterator", "Literal", "NotRequired", "ParamSpec",
+    "SignedOut", "TypeVar", "TypedDict", "functools", "httpx", "os", "quote", "re",
 })  # fmt: skip
-_RESERVED_METHODS = frozenset({"close", "http", "token", "api_keys"})
+_RESERVED_METHODS = frozenset({"close", "http", "token", "api_keys", "sign_in"})
+# The first line of a method's docstring: what it calls.
+_TITLE = re.compile(r"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) /")
 # Names a method body already uses; the second set belongs to the page iterators.
 _RESERVED_ARGS = frozenset({"self", "cls", "payload", "inner", "result", "json"})
 _ITERATOR_LOCALS = frozenset({"items", "max_pages", "position", "previous", "result"})
@@ -42,9 +48,28 @@ _CREDENTIAL = re.compile(r"token|csrf|xsrf|nonce|secret|signature|auth|session|a
 _WIDTH = 96
 
 
-def to_sdk(report: Json) -> str:
-    """The source of the client module."""
-    return _Generator(report).module()
+def to_sdk(report: Json, names: dict[str, str] | None = None) -> str:
+    """The source of the client module. ``names``: those of ``kept_names()``, to keep."""
+    return _Generator(report, names).module()
+
+
+def kept_names(source: str) -> dict[str, str]:
+    """The method names of a client written earlier, by what each calls ("GET /users").
+
+    Code that uses that client keeps working when it is generated again, renames made by hand
+    included. Raises ``SyntaxError`` when the file cannot be read.
+    """
+    found: dict[str, str] = {}
+    for node in ast.parse(source).body:
+        if not isinstance(node, ast.ClassDef) or node.name != "Client":
+            continue
+        for method in node.body:
+            if not isinstance(method, ast.FunctionDef) or method.name.startswith("_"):
+                continue
+            title = (ast.get_docstring(method) or "").partition("\n")[0].strip()
+            if _TITLE.match(title):
+                found[title] = method.name
+    return found
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +87,52 @@ def client_and_reads(report: Json) -> tuple[str, list[Read]]:
     """The client's source, with the reads ``verify`` may try."""
     generator = _Generator(report)
     return generator.module(), generator.reads()
+
+
+@dataclass(frozen=True, slots=True)
+class SignInField:
+    """One argument of the client's ``sign_in()``."""
+
+    name: str
+    secret: bool  # the password
+    required: bool  # the caller has to give it
+
+
+@dataclass(frozen=True, slots=True)
+class SignIn:
+    operation: str  # "POST /api/login"
+    fields: list[SignInField]
+    one_time: tuple[str, str] | None = None  # sign_in()'s arguments for a one-time code
+
+
+@dataclass(frozen=True, slots=True)
+class Tool:
+    """A method of the client, described for an AI agent."""
+
+    name: str
+    operation: str  # "GET /users/{user_id}"
+    description: str
+    schema: Json  # JSON Schema of the arguments
+    writes: bool
+
+
+def tools_of(report: Json) -> list[Tool]:
+    """The client's methods as agent tools: everything but signing in and streams."""
+    return _Generator(report).tools()
+
+
+def sign_in_of(report: Json) -> SignIn | None:
+    """How the generated client signs in, when the capture shows it."""
+    generator = _Generator(report)
+    key = generator.signing_in
+    if key is None:
+        return None
+    first, second = generator.sign_in_arguments()
+    fields = [
+        SignInField(a.name, bool(PASSWORD_FIELD.search(a.wire)), a.required and default is None)
+        for a, default in [*first, *second]
+    ]
+    return SignIn(key, fields, generator.one_time_names())
 
 
 @dataclass(slots=True)
@@ -88,7 +159,7 @@ class _Argument:
 
 
 class _Generator:
-    def __init__(self, report: Json) -> None:
+    def __init__(self, report: Json, names: dict[str, str] | None = None) -> None:
         self.report = report
         self.endpoints = cast(list[Json], report["endpoints"])
         summary = cast(Json, report["summary"])
@@ -100,18 +171,36 @@ class _Generator:
         }
         taken = set[str]()
         self.types = {name: _unique(_class_name(name), taken) for name in self.schemas}
-        self.methods = self._method_names()
+        self.methods = self._method_names(names or {})
         self.used_names = set(self.methods.values())
         self.by_key = {f"{e['method']} {e['path']}": e for e in self.endpoints}
         self._auto: dict[str, bool] = {}
         self.documents: list[str] = []
+        self.second_step: str | None = None
+        self.code_wire: str | None = None
+        self.signing_in = self._find_sign_in()
+        self.second_step, self.code_wire = self._find_one_time()
 
-    def _method_names(self) -> dict[str, str]:
+    def _method_names(self, kept: dict[str, str]) -> dict[str, str]:
+        """The names the caller's code already uses come first, new ones fill in around them."""
+        titles = {f"{e['method']} {e['path']}": _title(e) for e in self.endpoints}
+        # A parameter the new capture names differently is still the same route.
+        shapes: dict[str, list[str]] = {}
+        for title, name in kept.items():
+            if title not in titles.values():
+                shapes.setdefault(_shape_of(title), []).append(name)
         names: dict[str, str] = {}
         used = set(_RESERVED_METHODS)
+        for key, title in titles.items():
+            alike = shapes.get(_shape_of(title), [])
+            name = kept.get(title) or (alike[0] if len(alike) == 1 else None)
+            if name and name.isidentifier() and not keyword.iskeyword(name) and name not in used:
+                names[key] = name
+                used.add(name)
         for endpoint in self.endpoints:
             key = f"{endpoint['method']} {endpoint['path']}"
-            names[key] = _unique(_identifier(str(endpoint["operationId"])), used)
+            if key not in names:
+                names[key] = _unique(_identifier(str(endpoint["operationId"])), used)
         return names
 
     # -- module --------------------------------------------------------------------------
@@ -123,20 +212,48 @@ class _Generator:
             if endpoint.get("protocol") == "ws":
                 skipped.append(str(endpoint["route"]))
                 continue
-            methods += ["", *self._method(endpoint)]
+            method = self._method(endpoint)
+            key = f"{endpoint['method']} {endpoint['path']}"
+            streams = _mime(endpoint) == "text/event-stream"
+            if self.signing_in and key not in (self.signing_in, self.second_step) and not streams:
+                method = ["    @_resumes", *method]
+            methods += ["", *method]
             iterator = self._iterator(endpoint)
             if iterator:
                 methods += ["", *iterator]
         types = self._types()
-        body = "\n".join([*types, "", "", *self._client(methods)])
-        extra = [name for name in ("Iterator",) if re.search(rf"\b{name}\b", body + RUNTIME)]
-        typing = [
-            name
-            for name in ("Any", "Literal", "NotRequired", "TypedDict")
-            if re.search(rf"\b{name}\b", body + RUNTIME)
-        ]
+        runtime = RUNTIME.strip("\n")
+        before: list[str] = []
+        if self.signing_in:
+            methods = ["", *self._sign_in_method(), *methods]
+            # SignedOut and the other helpers stay at the end, the session methods in the class.
+            inside, outside = runtime.split("\n\n\nclass SignedOut", 1)
+            runtime = f"{inside}\n\n{SESSION.strip(chr(10))}\n\n\nclass SignedOut{outside}"
+            before = ["", "", RESUMES.strip("\n")]
+            if self.code_wire:
+                runtime = f"{runtime}\n\n\n{ONE_TIME.strip(chr(10))}"
+        body = "\n".join([*types, *before, "", "", *self._client(methods)])
+        used = body + runtime
+        extra = [n for n in ("Callable", "Iterator") if re.search(rf"\b{n}\b", used)]
+        names = (
+            "Any",
+            "Concatenate",
+            "Literal",
+            "NotRequired",
+            "ParamSpec",
+            "TypeVar",
+            "TypedDict",
+        )
+        typing = [name for name in names if re.search(rf"\b{name}\b", used)]
         head = self._docstring(skipped)
-        head += ["", "from __future__ import annotations", "", "import json", "import re"]
+        modules = ["json", "os", "re"]
+        if self.signing_in:
+            modules.append("functools")
+        if self.code_wire:
+            modules += ["base64", "hashlib", "hmac", "struct", "time"]
+        modules.sort()
+        head += ["", "from __future__ import annotations", ""]
+        head += [f"import {module}" for module in modules]
         if extra:
             head.append(f"from collections.abc import {', '.join(extra)}")
         head += [f"from typing import {', '.join(typing)}", "from urllib.parse import quote"]
@@ -146,7 +263,7 @@ class _Generator:
         head.append(f"AUTH_HOSTS = frozenset[str]({trusted})  # other hosts given credentials")
         for document in self.documents:
             head += ["", document]
-        source = "\n".join([*head, body, "", RUNTIME.strip("\n"), ""])
+        source = "\n".join([*head, body, "", runtime, ""])
         return source + self._main()
 
     def reads(self) -> list[Read]:
@@ -160,6 +277,61 @@ class _Generator:
             path = str(endpoint["path"])
             result.append(Read(key, path, self.methods[key], alone, streams))
         return result
+
+    def tools(self) -> list[Tool]:
+        found: list[Tool] = []
+        for endpoint in self.endpoints:
+            key = f"{endpoint['method']} {endpoint['path']}"
+            streams = _mime(endpoint) == "text/event-stream"
+            signing = key in (self.signing_in, self.second_step)
+            if endpoint.get("protocol") == "ws" or streams or signing:
+                continue
+            properties: Json = {}
+            required: list[str] = []
+            notes: list[str] = []
+            for argument in self._arguments(endpoint):
+                properties[argument.name] = self._argument_schema(endpoint, argument)
+                if not argument.optional:
+                    required.append(argument.name)
+                if argument.need is not None:
+                    origin = self._origin_text(argument.need)
+                    notes.append(f"{argument.name} is read from {origin} when omitted.")
+                elif argument.hint is not None:
+                    notes.append(f"{argument.name}: see {self._origin_text(argument.hint)}.")
+            title = f"{endpoint['summary']}: {endpoint['method']} {endpoint['route']}"
+            schema: Json = {"type": "object", "properties": properties, "required": required}
+            description = " ".join([f"{title}.", *notes])
+            writes = not _is_read(endpoint)
+            found.append(Tool(self.methods[key], key, description, schema, writes))
+        return found
+
+    def _argument_schema(self, endpoint: Json, argument: _Argument) -> object:
+        if argument.where == "body":
+            body = cast(Json, endpoint["requestBody"])
+            if not argument.wire:
+                return self._inline(body["schema"], frozenset())
+            if argument.wire == "query" and endpoint.get("protocol") == "graphql":
+                return {"type": "string"}
+            properties = cast(Json, self._resolve(body["schema"]).get("properties", {}))
+            return self._inline(properties.get(argument.wire, {}), frozenset())
+        for parameter in cast(list[Json], endpoint["parameters"]):
+            if parameter["in"] == argument.where and parameter["name"] == argument.wire:
+                return self._inline(parameter["schema"], frozenset())
+        return {"type": "string"}
+
+    def _inline(self, schema: object, seen: frozenset[str]) -> object:
+        """``schema`` with its references written out; a type inside itself becomes ``{}``."""
+        if isinstance(schema, list):
+            return [self._inline(item, seen) for item in cast(list[object], schema)]
+        if not isinstance(schema, dict):
+            return schema
+        s = cast(Json, schema)
+        name = ref_name(s)
+        if name is not None:
+            if name in seen or len(seen) > 5:
+                return {}
+            return self._inline(self.schemas.get(name, {}), seen | {name})
+        return {key: self._inline(value, seen) for key, value in s.items()}
 
     def _trusted_hosts(self) -> list[str]:
         """Hosts other than the site that the capture sent credentials to."""
@@ -271,7 +443,9 @@ class _Generator:
         basic = any(s.get("scheme") == "basic" for s in auth)
         lines = [
             "class Client:",
-            '    """``Client(token=...)`` for tokens, ``cookies=`` for a signed-in session."""',
+            '    """``token=``, ``cookies=`` or a ``session_file=`` for a signed-in session."""'
+            if not self.signing_in
+            else '    """``sign_in()`` once: the client signs back in by itself afterwards."""',
             "",
             "    def __init__(",
             "        self,",
@@ -282,11 +456,13 @@ class _Generator:
         if basic:
             lines.append("        auth: tuple[str, str] | None = None,")
         taken = {"self", "base_url", "token", "auth", "headers", "cookies", "timeout"}
+        taken.add("session_file")
         names = {str(s["name"]): _unique(_identifier(str(s["name"])), taken) for s in keys}
         lines += [f"        {python}: str | None = None," for python in names.values()]
         lines += [
             "        headers: dict[str, str] | None = None,",
             "        cookies: dict[str, str] | None = None,",
+            "        session_file: str | None = None,",
             "        timeout: float = 30.0,",
             "    ) -> None:",
             "        self.http = httpx.Client(",
@@ -318,8 +494,141 @@ class _Generator:
             "        self._seen: dict[str, Any] = {}  # latest result of each method",
             "        self._received: dict[str, str] = {}  # latest response headers",
             "        self._pages: dict[str, httpx.Response] = {}",
+            "        self._session_file: str | None = None",
+            "        self._saved: dict[str, Any] = {}  # what the session file holds",
+            "        self._entering = False",
         ]
+        if self.signing_in:
+            lines += [
+                "        self._sign_in: Callable[[], object] | None = None  # set by sign_in()",
+                "        self._gave_up = False",
+                "        if session_file is not None:",
+                "            self._open(session_file)",
+            ]
+        else:
+            lines += [
+                "        if session_file is not None and not self._open(session_file):",
+                '            host = f"{self.http.base_url.host} in {session_file}"',
+                '            raise SignedOut(f"no session for {host}: run `apiharvest login`")',
+            ]
         return [*lines, *methods]
+
+    # -- signing in ----------------------------------------------------------------------
+
+    def _find_sign_in(self) -> str | None:
+        best: tuple[int, str] | None = None
+        for endpoint in self.endpoints:
+            body = cast(Json | None, endpoint["requestBody"])
+            if body is None or endpoint.get("protocol") != "http":
+                continue
+            key = f"{endpoint['method']} {endpoint['path']}"
+            fields = cast(Json, self._resolve(body["schema"]).get("properties", {}))
+            rank = sign_in_rank(
+                str(endpoint["method"]),
+                str(endpoint["path"]),
+                fields,
+                gives_token=bool(self._token_sources(key)),
+            )
+            if rank and (best is None or rank > best[0]):
+                best = rank, key
+        return best[1] if best else None
+
+    def _find_one_time(self) -> tuple[str | None, str | None]:
+        """``(second request, code field)``: the code may also be part of the first one."""
+        if self.signing_in is None:
+            return None, None
+        first = self.by_key[self.signing_in]
+        found = code_field(str(first["path"]), self._body_fields(first))
+        if found:
+            return None, found
+        for endpoint in self.endpoints:
+            if endpoint.get("protocol") != "http" or endpoint is first:
+                continue
+            method, path = str(endpoint["method"]), str(endpoint["path"])
+            found = second_step_field(method, path, self._body_fields(endpoint))
+            if found:
+                return f"{method} {path}", found
+        return None, None
+
+    def _body_fields(self, endpoint: Json) -> Json:
+        body = cast(Json | None, endpoint["requestBody"])
+        if body is None:
+            return {}
+        return cast(Json, self._resolve(body["schema"]).get("properties", {}))
+
+    def sign_in_arguments(
+        self,
+    ) -> tuple[list[tuple[_Argument, str | None]], list[tuple[_Argument, str | None]]]:
+        """What ``sign_in()`` asks for, for each request, with the default of fixed values."""
+
+        def asked(key: str | None) -> list[tuple[_Argument, str | None]]:
+            result: list[tuple[_Argument, str | None]] = []
+            for argument in self._arguments(self.by_key[key]) if key else []:
+                if argument.need is not None or argument.mirror is not None:
+                    continue  # the method reads it by itself (a CSRF token...)
+                if argument.where == "body" and argument.wire == self.code_wire:
+                    continue  # computed or asked for when signing in
+                only = re.fullmatch(r'Literal\[("[^"\\]*")\]', argument.kind)
+                result.append((argument, only.group(1) if only else None))
+            return result
+
+        first = asked(self.signing_in)
+        names = {argument.name for argument, _ in first}
+        second = [(a, d) for a, d in asked(self.second_step) if a.required and a.name not in names]
+        return first, second
+
+    def one_time_names(self) -> tuple[str, str] | None:
+        if not self.code_wire:
+            return None
+        first, second = self.sign_in_arguments()
+        taken = {argument.name for argument, _ in [*first, *second]}
+        return _unique("totp_secret", taken), _unique("code", taken)
+
+    def _sign_in_method(self) -> list[str]:
+        name = self.methods[str(self.signing_in)]
+        first, second = self.sign_in_arguments()
+        parts = ["self", "*"]
+        for argument, default in [*first, *second]:
+            parts.append(f"{argument.signature} = {default}" if default else argument.signature)
+        one_time = self.one_time_names()
+        if one_time:
+            secret, code = one_time
+            parts += [f"{secret}: str | None = None", f"{code}: Callable[[], str] | None = None"]
+        keep = "session_file"
+        while any(argument.name == keep for argument, _ in [*first, *second]):
+            keep += "_"
+        parts.append(f"{keep}: str | None = None")
+
+        def call(key: str, asked: list[tuple[_Argument, str | None]]) -> str:
+            passed = [f"{a.name}={a.name}" for a, _ in asked]
+            for argument in self._arguments(self.by_key[key]):
+                if one_time and argument.where == "body" and argument.wire == self.code_wire:
+                    passed.append(f"{argument.name}=_one_time({one_time[0]}, {one_time[1]})")
+            return f"self.{self.methods[key]}({', '.join(passed)})"
+
+        if self.second_step:
+            signing = [
+                "",
+                "        def steps() -> object:",
+                f"            {call(str(self.signing_in), first)}",
+                f"            return {call(self.second_step, second)}",
+                "",
+                "        self._sign_in = steps",
+            ]
+        else:
+            signing = [f"        self._sign_in = lambda: {call(str(self.signing_in), first)}"]
+        return [
+            "    def sign_in(",
+            *(f"        {part}," for part in parts),
+            "    ) -> None:",
+            '        """Sign in now, and again by itself whenever the session runs out.',
+            "",
+            f"        With ``{keep}=``, the session is kept in that file for the next runs.",
+            f"        Calls {name}().",
+            '        """',
+            *signing,
+            f"        self._resume({keep})",
+        ]
 
     # -- methods -------------------------------------------------------------------------
 
@@ -353,7 +662,8 @@ class _Generator:
             if need["in"] == "header" and need["name"] not in known and need["name"] not in secret:
                 add(str(need["name"]), "header", "str", True, need)
         arguments += self._body_arguments(endpoint, by_target, used)
-        _limit_chains(endpoint, arguments)
+        second = f"{endpoint['method']} {endpoint['path']}" == self.second_step
+        _limit_chains(endpoint, arguments, self.signing_in if second else None)
         return arguments
 
     def _body_arguments(
@@ -448,9 +758,7 @@ class _Generator:
         ]
 
     def _doc(self, endpoint: Json, arguments: list[_Argument]) -> list[str]:
-        title = f"{endpoint['method']} {endpoint['route']}"
-        if endpoint.get("name"):
-            title += f"  ({endpoint['name']})"
+        title = _title(endpoint)
         notes: list[str] = []
         for argument in arguments:
             if argument.need is not None:
@@ -784,7 +1092,7 @@ class _Generator:
         return lines
 
 
-def _limit_chains(endpoint: Json, arguments: list[_Argument]) -> None:
+def _limit_chains(endpoint: Json, arguments: list[_Argument], sign_in: str | None) -> None:
     """Decide which inputs the client may fill by itself.
 
     A call that writes never picks its own target: ``delete_post()`` must not delete whatever
@@ -801,6 +1109,8 @@ def _limit_chains(endpoint: Json, arguments: list[_Argument]) -> None:
         need = argument.need
         if need is None:
             continue
+        if sign_in and need["operation"] == sign_in:
+            continue  # what the password answered goes into the next step of signing in
         twin = paths.get(_source_of(need)) if argument.where in ("body", "query") else None
         if twin is not None and snake(argument.wire) in ("id", snake(twin.wire)):
             argument.mirror, argument.need = twin.name, None
@@ -985,6 +1295,18 @@ def _literal(value: object) -> str:
 def _encodable(text: str) -> str:
     """Without the lone surrogates JSON allows and a source file cannot hold."""
     return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def _title(endpoint: Json) -> str:
+    title = f"{endpoint['method']} {endpoint['route']}"
+    if endpoint.get("name"):
+        title += f"  ({endpoint['name']})"
+    return _clean(title).strip()
+
+
+def _shape_of(title: str) -> str:
+    """``title`` with its parameter names left out."""
+    return re.sub(r"\{[^{}]*\}", "{}", title)
 
 
 def _clean(text: str) -> str:

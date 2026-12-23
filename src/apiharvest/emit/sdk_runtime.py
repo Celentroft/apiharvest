@@ -36,6 +36,7 @@ RUNTIME = '''
         if redirects or not response.is_redirect:
             response.raise_for_status()
         self._received.update({k.lower(): v for k, v in response.headers.items()})
+        self._keep()
         return response
 
     def _json(self, name: str, method: str, url: str, **kwargs: Any) -> Any:
@@ -43,8 +44,11 @@ RUNTIME = '''
         try:
             result = response.json() if response.content else None
         except ValueError:
+            first = response.history[0] if response.history else None
+            # A read bounced to a page: the session ran out. A write may have happened.
+            kind = SignedOut if first and first.request.method == "GET" else RuntimeError
             where = response.url.path
-            raise RuntimeError(f"{url}: {where} did not answer JSON. Sign in first?") from None
+            raise kind(f"{url}: {where} did not answer JSON. Sign in first?") from None
         self._seen[name] = result
         return result
 
@@ -96,6 +100,46 @@ RUNTIME = '''
             except KeyError:
                 pass
 
+    def _open(self, path: str) -> bool:
+        """Use the session kept in ``path`` (``apiharvest login`` writes one)."""
+        try:
+            with open(path, encoding="utf-8") as file:
+                saved = json.load(file)
+            host = self.http.base_url.host
+            if host not in saved["hosts"]:
+                return False  # another site's session: not sent, and left as it is
+            for name, value, domain, where in saved["cookies"]:
+                self.http.cookies.set(name, value, domain=domain, path=where)
+            self.token = saved["tokens"].get(host) or self.token
+            for name, (place, value) in saved.get("api_keys", {}).get(host, {}).items():
+                self.api_keys[name] = (place, value)
+        except FileNotFoundError:
+            self._session_file = path  # nothing yet: signing in writes it
+            return False
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return False
+        self._session_file, self._saved = path, saved
+        return True
+
+    def _keep(self) -> None:
+        """Write the session to its file when it changed: some sites renew cookies."""
+        if self._session_file is None or self._entering:
+            return
+        host = self.http.base_url.host
+        tokens = {**self._saved.get("tokens", {}), host: self.token}
+        saved = {
+            "hosts": sorted({host, *self._saved.get("hosts", [])}),
+            "cookies": [[c.name, c.value, c.domain, c.path] for c in self.http.cookies.jar],
+            "tokens": {k: v for k, v in tokens.items() if v},
+            "api_keys": self._saved.get("api_keys", {}),
+        }
+        if saved == self._saved:
+            return
+        handle = os.open(self._session_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            json.dump(saved, file)
+        self._saved = saved
+
     def _stored(self, name: str) -> str | None:
         # http.cookies.get() raises when one name is set for two paths or domains.
         return next((c.value for c in self.http.cookies.jar if c.name == name), None)
@@ -124,9 +168,13 @@ RUNTIME = '''
         if value is None:
             del self._pages[url]  # look again next time: signing in changes the page
             if response.history:
-                raise LookupError(f"{url} redirects to {response.url.path}: sign in first")
+                raise SignedOut(f"{url} redirects to {response.url.path}: sign in first")
             raise LookupError(f"no {kind} {name!r} on {url}")
         return value
+
+
+class SignedOut(RuntimeError, LookupError):
+    """The site asks to sign in instead of answering."""
 
 
 def _dig(value: Any, path: list[Any]) -> Any:
@@ -163,4 +211,96 @@ def _tag(html: str, kind: str, name: str) -> str | None:
         if attributes.get("name") == name:
             return attributes.get("content" if kind == "meta" else "value")
     return None
+'''
+
+# Added to the client when the capture shows how to sign in.
+SESSION = '''
+    # -- staying signed in -------------------------------------------------------------
+
+    def _resume(self, session_file: str | None) -> None:
+        path = session_file or self._session_file
+        if path is None or not self._open(path):
+            if session_file is not None:  # asked for by name: the new session goes there
+                self._session_file, self._saved = session_file, {}
+            self._enter()
+            self._keep()
+
+    def _enter(self) -> None:
+        """Sign in from a clean slate, as a new browser would."""
+        if self._sign_in is None:
+            return
+        self._entering = True
+        try:
+            self.token = None
+            self.http.cookies.clear()
+            self._pages.clear()
+            self._received.clear()
+            answer = self._sign_in()
+            # Only an address (a redirect) is read: a welcome page may well say "login".
+            address = answer if isinstance(answer, str) and _ADDRESS.fullmatch(answer) else ""
+            if _REFUSED.search(address):
+                raise SignedOut("sign-in refused: check what you gave sign_in()")
+        finally:
+            self._entering = False
+        self._keep()
+
+    def _expired(self, error: Exception) -> bool:
+        if self._sign_in is None or self._entering or self._gave_up:
+            return False
+        if isinstance(error, httpx.HTTPStatusError):
+            status, url = error.response.status_code, error.response.url
+            return status in (401, 419) and self._ours(url)
+        return True
+
+'''
+
+# Added when signing in asks for a one-time code.
+ONE_TIME = '''
+def _totp(secret: str) -> str:
+    """The six digits an authenticator app shows right now (RFC 6238)."""
+    clean = secret.replace(" ", "").upper()
+    key = base64.b32decode(clean + "=" * (-len(clean) % 8))
+    digest = hmac.new(key, struct.pack(">Q", int(time.time()) // 30), hashlib.sha1).digest()
+    offset = digest[-1] & 15
+    number = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
+    return f"{number % 1_000_000:06d}"
+
+
+def _one_time(totp_secret: str | None, code: Callable[[], str] | None) -> str:
+    if code is not None:
+        return code()
+    if totp_secret is None:
+        raise SignedOut("the site asks for a one-time code: give sign_in() totp_secret= or code=")
+    return _totp(totp_secret)
+'''
+
+RESUMES = '''
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+_REFUSED = re.compile(r"log-?in|sign-?in|[?&/]error|fail|denied", re.IGNORECASE)
+_ADDRESS = re.compile(r"[^<>\\s]{1,500}")
+
+
+def _resumes(
+    method: Callable[Concatenate[Client, _P], _R],
+) -> Callable[Concatenate[Client, _P], _R]:
+    """When the session has run out, sign in again and repeat the call."""
+
+    @functools.wraps(method)
+    def call(self: Client, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
+        try:
+            result = method(self, *args, **kwargs)
+        except (httpx.HTTPStatusError, SignedOut) as error:
+            if not self._expired(error):
+                raise
+        else:
+            self._gave_up = False
+            return result
+        self._enter()
+        self._gave_up = True  # still refused after this: do not sign in over and over
+        result = method(self, *args, **kwargs)
+        self._gave_up = False
+        return result
+
+    return call
 '''

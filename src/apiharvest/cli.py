@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -18,9 +19,11 @@ import typer
 from rich.console import Console, RenderableType
 
 from apiharvest import __version__, ui
+from apiharvest.diff import compare
 from apiharvest.emit.openapi import dump, to_openapi
 from apiharvest.emit.report import CaptureInfo, build_report, render
-from apiharvest.emit.sdk import to_sdk
+from apiharvest.emit.sdk import kept_names, sign_in_of, to_sdk, tools_of
+from apiharvest.infer.calls import build_calls
 from apiharvest.infer.paths import DEFAULT_THRESHOLD, split_path
 from apiharvest.infer.schema import InferOptions
 from apiharvest.ingest.filter import Selection, choose
@@ -90,6 +93,14 @@ EnumsOpt = Annotated[
 ]
 OutputOpt = Annotated[
     Path | None, typer.Option("--output", "-o", help="Write here instead of stdout.")
+]
+BrowserOpt = Annotated[
+    str | None,
+    typer.Option(help="Chrome, Edge, Chromium or Brave. Env: [cyan]APIHARVEST_BROWSER[/]."),
+]
+SessionFileOpt = Annotated[
+    Path | None,
+    typer.Option("--session-file", help="Use the session [cyan]apiharvest login[/] saved."),
 ]
 SvgOpt = Annotated[
     Path | None,
@@ -171,6 +182,41 @@ def explore(
     """Full-screen explorer: browse endpoints, schemas and ready-made client code."""
     if not _interactive():
         _fail("explore needs an interactive terminal. Use inspect, show or report instead.")
+    options = (host, all_hosts, template, param_threshold, enums)
+    _browse(capture, *options, animate=animate and "NO_COLOR" not in os.environ)
+
+
+@app.command()
+def traffic(
+    capture: CaptureArg,
+    host: HostOpt = None,
+    all_hosts: AllHostsOpt = False,
+    template: TemplateOpt = None,
+    param_threshold: ThresholdOpt = DEFAULT_THRESHOLD,
+    enums: EnumsOpt = True,
+) -> None:
+    """Every call with its real data: what it sent, got back, changed in the cookies.
+
+    Follows each value from the answer that gave it to the calls that reuse it. Values are only
+    shown on screen; passwords, tokens and cookies stay masked until you press [cyan]m[/].
+    """
+    if not _interactive():
+        _fail("traffic needs an interactive terminal. Use inspect, show or report instead.")
+    _browse(capture, host, all_hosts, template, param_threshold, enums, traffic=True)
+
+
+def _browse(
+    capture: list[Path],
+    host: list[str] | None,
+    all_hosts: bool,
+    template: list[str] | None,
+    param_threshold: int,
+    enums: bool,
+    *,
+    traffic: bool = False,
+    animate: bool = False,
+) -> None:
+    """The full-screen views of a capture, starting on its routes or on its traffic."""
     with _pipeline() as pipe:
         analysis = _analyze(pipe, capture, host, all_hosts, template, param_threshold)
         document, report = pipe.run(
@@ -179,10 +225,11 @@ def explore(
             lambda: analysis.build(enums=enums),
             lambda built: _describe(built[1]),
         )
-    # Textual is slow to import: only this command pays for it.
+        calls = build_calls(analysis.capture.exchanges)
+    # Textual is slow to import: only these commands pay for it.
     from apiharvest.explorer import explore as run_explorer  # noqa: PLC0415
 
-    run_explorer(report, document, animate=animate and "NO_COLOR" not in os.environ)
+    run_explorer(report, document, calls=calls, traffic=traffic, animate=animate)
 
 
 @app.command()
@@ -280,23 +327,54 @@ def sdk(
     template: TemplateOpt = None,
     param_threshold: ThresholdOpt = DEFAULT_THRESHOLD,
     enums: EnumsOpt = True,
+    keep_names: Annotated[
+        bool, typer.Option(help="Keep the method names of the client being replaced.")
+    ] = True,
 ) -> None:
     """Write a Python client that runs: one method per endpoint, call chains wired.
 
-    The client needs httpx and Python 3.11+. It holds no value from the capture.
+    The client needs httpx and Python 3.11+. It holds no value from the capture. Written again
+    over an earlier one, it keeps the names your code already calls, your renames included.
     """
+    before = _names_of(output) if keep_names and output else {}
     with _pipeline() as pipe:
         analysis = _analyze(pipe, capture, host, all_hosts, template, param_threshold)
         source = pipe.run(
             "client",
             "writing the Python client",
-            lambda: to_sdk(analysis.report(enums=enums)),
+            lambda: to_sdk(analysis.report(enums=enums), before),
             lambda s: f"{s.count(chr(10)):,} lines of Python",
         )
     _note_hosts(analysis)
     _emit(source, output)
     if output and not state.quiet:
         err.print(ui.success(f"client {ui.g().arrow} {output}  (pip install httpx)"))
+        if before:
+            err.print(ui.note(_names_change(before, kept_names(source))))
+
+
+def _names_of(path: Path) -> dict[str, str]:
+    """The method names of the client apiharvest wrote at ``path``, to keep them."""
+    try:
+        source = path.read_text(encoding="utf-8")
+        return kept_names(source) if "Generated by apiharvest" in source else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, SyntaxError, ValueError):
+        err.print(ui.note(f"cannot read the method names of {path}: writing new ones"))
+        return {}
+
+
+def _names_change(before: dict[str, str], after: dict[str, str]) -> str:
+    old, new = set(before.values()), set(after.values())
+    parts = [f"{len(old & new)} method names kept"]
+    if new - old:
+        parts.append(f"{len(new - old)} new")
+    if old - new:
+        gone = sorted(old - new)
+        listed = ", ".join(gone[:5]) + (", ..." if len(gone) > 5 else "")
+        parts.append(f"{len(gone)} gone: {listed}")
+    return "; ".join(parts)
 
 
 @app.command()
@@ -385,58 +463,129 @@ def record(
     output: Annotated[
         Path | None, typer.Option("--output", "-o", help="Default: captures/<host>.har.")
     ] = None,
-    browser: Annotated[
-        str | None,
-        typer.Option(help="Chrome, Edge, Chromium or Brave. Env: [cyan]APIHARVEST_BROWSER[/]."),
+    browser: BrowserOpt = None,
+    live: Annotated[
+        bool | None,
+        typer.Option(help="Full-screen view filling up as you browse. Default in a terminal."),
     ] = None,
 ) -> None:
     """Browse a site in a separate browser window and save the capture. No DevTools needed.
 
     The window has an empty profile: sign in there, use the site, then close it (or Ctrl+C).
+    Routes, schemas and client code show up full screen while you browse.
     The capture holds your session: typed passwords are blanked, cookies and tokens are not.
     """
     # The browser and its protocol are only needed here.
-    from apiharvest.live.record import RecordError, write_har  # noqa: PLC0415
+    from apiharvest.live.record import RecordError, find_browser, write_har  # noqa: PLC0415
     from apiharvest.live.record import record as record_session  # noqa: PLC0415
 
-    address = url if "://" in url else f"https://{url}"
-    host = urlsplit(address).hostname
-    if urlsplit(address).scheme not in ("http", "https") or not host:
-        _fail(f"{url!r} is not a web address", code=2)
+    address, host = _address(url)
     path = output or _free_path(Path("captures"), host)
-    sep = ui.g().sep
+
+    def save(entries: list[dict[str, object]]) -> str:
+        write_har(entries, path)
+        if output is None:
+            _keep_out_of_git(path.parent)
+        return str(path)
+
     err.print(
         ui.note(
             "a separate browser window opens, with an empty profile. Sign in and use the site, "
             "then close the window."
         )
     )
+    if live is None:
+        live = _interactive() and not state.quiet
     try:
-        with err.status(
-            "starting the browser", spinner=ui.g().spinner, spinner_style=ui.ACCENT
-        ) as status:
-            entries = record_session(
-                address,
-                browser=browser,
-                progress=lambda n: status.update(
-                    f"recording {sep} {n:,} requests {sep} close the window to finish"
+        if live:
+            find_browser(browser)  # say there is none before taking over the screen
+            from apiharvest.live.view import LiveExplorer  # noqa: PLC0415 - Textual is slow
+
+            screen = LiveExplorer(
+                lambda watch, stop: record_session(
+                    address, browser=browser, watch=watch, stop=stop
                 ),
+                save,
+                name=path.name,
+                site=host,
             )
+            screen.run()
+            if screen.error is not None:
+                raise screen.error
+            count = screen.entries
+        else:
+            sep = ui.g().sep
+            with err.status(
+                "starting the browser", spinner=ui.g().spinner, spinner_style=ui.ACCENT
+            ) as status:
+                entries = record_session(
+                    address,
+                    browser=browser,
+                    progress=lambda n: status.update(
+                        f"recording {sep} {n:,} requests {sep} close the window to finish"
+                    ),
+                )
+            count = len(entries)
+            if entries:
+                save(entries)
     except RecordError as exc:
         _fail(str(exc))
-    if not entries:
-        _fail("nothing was recorded")
-    try:
-        write_har(entries, path)
-        if output is None and not (path.parent / ".gitignore").exists():
-            (path.parent / ".gitignore").write_text("*\n", encoding="utf-8")  # never committed
     except OSError as exc:
         _fail(f"cannot write {path}: {exc.strerror or exc}")
-    err.print(ui.success(f"{len(entries):,} requests {ui.g().arrow} {path}"))
+    if not count:
+        _fail("nothing was recorded")
+    err.print(ui.success(f"{count:,} requests {ui.g().arrow} {path}"))
     err.print(ui.note("this file holds your session: do not share or commit it"))
     name = f'"{path}"' if " " in str(path) else str(path)
-    for command in ("inspect", "sdk", "verify"):
+    for command in ("traffic", "inspect", "sdk", "verify"):
         err.print(ui.hint(f"apiharvest {command} {name}"))
+
+
+@app.command()
+def login(
+    url: Annotated[str, typer.Argument(metavar="URL", help="The sign-in page of the site.")],
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Default: captures/<host>.session.json."),
+    ] = None,
+    browser: BrowserOpt = None,
+) -> None:
+    """Sign in by hand once, and keep that session for the generated client.
+
+    Two-factor codes, CAPTCHAs, "sign in with..." buttons: do them in the window that opens,
+    then close it. Use the file with [cyan]Client(session_file=...)[/] or
+    [cyan]verify --session-file[/]. Nothing else of the browsing is saved.
+    """
+    from apiharvest.live.record import RecordError  # noqa: PLC0415 - only needed here
+    from apiharvest.live.record import record as record_session  # noqa: PLC0415
+    from apiharvest.live.session import is_empty, session_document, write_session  # noqa: PLC0415
+
+    address, host = _address(url)
+    path = output or Path("captures") / f"{re.sub(r'[^\w.-]+', '_', host)}.session.json"
+    err.print(ui.note("sign in in the browser window, then close it."))
+    jar: list[dict[str, object]] = []
+
+    def keep(cookies: list[dict[str, object]]) -> None:
+        jar[:] = cookies
+
+    try:
+        with err.status("waiting for you to sign in", spinner=ui.g().spinner):
+            entries = record_session(address, browser=browser, cookies=keep)
+        session = session_document(entries, jar)
+        if is_empty(session):
+            _fail("no cookie and no token: was anyone signed in?")
+        write_session(session, path)
+        if output is None:
+            _keep_out_of_git(path.parent)
+    except RecordError as exc:
+        _fail(str(exc))
+    except OSError as exc:
+        _fail(f"cannot write {path}: {exc.strerror or exc}")
+    err.print(ui.success(f"session {ui.g().arrow} {path}"))
+    err.print(ui.note("this file is your session: do not share or commit it"))
+    name = f'"{path}"' if " " in str(path) else str(path)
+    err.print(ui.hint(f"Client(session_file={str(path.as_posix())!r})"))
+    err.print(ui.hint(f"apiharvest verify capture.har --session-file {name}"))
 
 
 @app.command()
@@ -449,6 +598,16 @@ def verify(
     session: Annotated[
         bool, typer.Option(help="Sign the calls with the cookies and tokens of the capture.")
     ] = True,
+    sign_in: Annotated[
+        bool,
+        typer.Option(
+            "--sign-in",
+            help="Sign in afresh instead, with [cyan]APIHARVEST_USERNAME[/] and "
+            "[cyan]APIHARVEST_PASSWORD[/] (or typed when asked), and "
+            "[cyan]APIHARVEST_TOTP_SECRET[/] for two-factor codes.",
+        ),
+    ] = False,
+    session_file: SessionFileOpt = None,
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Send without asking.")] = False,
     delay: Annotated[float, typer.Option(min=0, help="Seconds between calls.")] = 0.5,
     limit: Annotated[int, typer.Option(min=1, help="Most endpoints to try.")] = 50,
@@ -462,7 +621,8 @@ def verify(
     """Call the client's [cyan]GET[/] endpoints on the live site: does it still work?
 
     Says which calls answer, which fail and which answers changed shape since the capture.
-    Writes are never sent. Exits 1 when a call fails, so it can run on a schedule.
+    Writes are never sent, except the sign-in that [cyan]--sign-in[/] asks for.
+    Exits 1 when a call fails, so it can run on a schedule.
     """
     from apiharvest.live import verify as live  # noqa: PLC0415 - httpx is only needed here
 
@@ -477,15 +637,25 @@ def verify(
     _, reads, left = live.plan(report)
     if not reads:
         _fail("no GET endpoint can be called from this capture without arguments")
-    proof = live.session_from(analysis.capture.exchanges, report) if session else live.Session()
+    if session_file is not None and not session_file.is_file():
+        _fail(f"no session file at {session_file}: run apiharvest login")
+    credentials = _credentials(report) if sign_in else None
+    captured = session and credentials is None and session_file is None
+    proof = live.session_from(analysis.capture.exchanges, report) if captured else live.Session()
     summary = cast(dict[str, object], report["summary"])
     target = ", ".join(cast(list[str], summary["hosts"]))
     signed = "without credentials" if proof.empty else "signed with the capture's session"
+    if session_file is not None:
+        signed = f"with the session of {session_file.name}"
+    writes = "Writes are never sent."
+    if credentials is not None:
+        signed = "after signing in"
+        writes = "The sign-in is the only write sent."
     if not (yes and state.quiet):
         err.print(
             ui.note(
                 f"{min(len(reads), limit)} GET requests (plus those that fetch ids) to {target}, "
-                f"{signed}. Writes are never sent."
+                f"{signed}. {writes}"
             )
         )
     if not yes:
@@ -498,7 +668,20 @@ def verify(
             ui.check_line(check.operation, check.outcome, check.status, check.seconds, check.detail)
         )
 
-    checks = live.verify(report, proof, delay=delay, limit=limit, progress=show)
+    try:
+        checks = live.verify(
+            report,
+            proof,
+            credentials=credentials,
+            session_file=session_file,
+            delay=delay,
+            limit=limit,
+            progress=show,
+        )
+    except live.SessionError as exc:
+        _fail(str(exc))
+    except live.SignInError as exc:
+        _fail(f"sign-in failed: {exc}")
     for check in checks[: len(left)]:
         show(check)
     counts = Counter(c.outcome for c in checks)
@@ -510,7 +693,129 @@ def verify(
         raise typer.Exit(1)
 
 
+@app.command()
+def mcp(
+    capture: CaptureArg,
+    host: HostOpt = None,
+    all_hosts: AllHostsOpt = False,
+    template: TemplateOpt = None,
+    param_threshold: ThresholdOpt = DEFAULT_THRESHOLD,
+    allow_writes: Annotated[
+        bool,
+        typer.Option("--allow-writes", help="Also offer the tools that change things."),
+    ] = False,
+    session: Annotated[
+        bool, typer.Option(help="Sign the calls with the cookies and tokens of the capture.")
+    ] = True,
+    session_file: SessionFileOpt = None,
+    sign_in: Annotated[
+        bool,
+        typer.Option(
+            "--sign-in",
+            help="Sign in instead, with [cyan]APIHARVEST_USERNAME[/] and "
+            "[cyan]APIHARVEST_PASSWORD[/], and again whenever the session runs out.",
+        ),
+    ] = False,
+) -> None:
+    """Serve the captured API to an AI agent (Model Context Protocol, on stdin and stdout).
+
+    Claude Code: [cyan]claude mcp add myapi -- apiharvest mcp capture.har[/]. Only reads are
+    offered unless [cyan]--allow-writes[/] is given. What the site answers goes to the agent.
+    """
+    from apiharvest.live import verify as live  # noqa: PLC0415 - httpx is only needed here
+    from apiharvest.live.mcp import Server  # noqa: PLC0415
+
+    with _pipeline() as pipe:
+        analysis = _analyze(pipe, capture, host, all_hosts, template, param_threshold)
+        report = pipe.run("schemas", "inferring schemas", analysis.report, _describe)
+    if session_file is not None and not session_file.is_file():
+        _fail(f"no session file at {session_file}: run apiharvest login")
+    # stdin carries the protocol: nothing can be typed, so the credentials come from the env.
+    credentials = _credentials(report, ask=False) if sign_in else None
+    captured = session and credentials is None and session_file is None
+    proof = live.session_from(analysis.capture.exchanges, report) if captured else live.Session()
+    try:
+        client = live.connect(
+            live.plan(report)[0], proof, credentials=credentials, session_file=session_file
+        )
+    except (live.SessionError, live.SignInError) as exc:
+        _fail(str(exc))
+    server = Server(tools_of(report), client, allow_writes=allow_writes)
+    if not state.quiet:
+        hidden = f"; {server.hidden} more with --allow-writes" if server.hidden else ""
+        err.print(ui.note(f"{len(server.tools)} tools over MCP{hidden}. Ctrl+C stops."))
+    with contextlib.suppress(KeyboardInterrupt):
+        server.serve((line.decode("utf-8", "replace") for line in sys.stdin.buffer), _send_line)
+
+
+def _send_line(line: str) -> None:
+    sys.stdout.buffer.write(line.encode("utf-8", "replace"))
+    sys.stdout.buffer.flush()
+
+
+@app.command()
+def diff(
+    old: Annotated[Path, typer.Argument(metavar="OLD", help="The earlier capture.")],
+    new: Annotated[Path, typer.Argument(metavar="NEW", help="A later capture of the same site.")],
+    host: HostOpt = None,
+    all_hosts: AllHostsOpt = False,
+    template: TemplateOpt = None,
+    param_threshold: ThresholdOpt = DEFAULT_THRESHOLD,
+    output: Annotated[
+        Path | None, typer.Option("--output", "-o", help="Also save the changes as JSON.")
+    ] = None,
+) -> None:
+    """What changed in the API between two captures, and what breaks.
+
+    Breaking: a field that is gone or changed type, a request that needs something new, an
+    endpoint that stopped succeeding. Exits 1 when there is one. Nothing is sent.
+    """
+    reports: list[dict[str, object]] = []
+    for path in (old, new):
+        with _pipeline() as pipe:
+            analysis = _analyze(pipe, [path], host, all_hosts, template, param_threshold)
+            reports.append(pipe.run("schemas", "inferring schemas", analysis.report, _describe))
+    changes = compare(reports[0], reports[1])
+    out.print(ui.change_list([(c.operation, c.breaking, c.what) for c in changes]))
+    if output is not None:
+        document = {"changes": [c.as_dict() for c in changes]}
+        _emit(json.dumps(document, indent=2) + "\n", output)
+    if any(c.breaking for c in changes):
+        raise typer.Exit(1)
+
+
 # -- helpers -------------------------------------------------------------------------------
+
+
+def _credentials(report: dict[str, object], *, ask: bool = True) -> dict[str, object]:
+    """What ``sign_in()`` needs, from the environment or typed. Never taken from the capture."""
+    typed = ask and _interactive()
+    found = sign_in_of(report)
+    if found is None:
+        _fail("this capture shows no sign-in: record one, starting from the sign-in page")
+    others = [f for f in found.fields if f.required and not f.secret]
+    if len(others) > 1:
+        names = ", ".join(f.name for f in others)
+        _fail(f"this sign-in needs {names}: call the client's sign_in() from your own script")
+    asked = [("APIHARVEST_USERNAME", f) for f in others]
+    asked += [("APIHARVEST_PASSWORD", f) for f in found.fields if f.secret]
+    values: dict[str, object] = {}
+    for variable, wanted in asked:
+        value = os.environ.get(variable, "")
+        if not value and typed:
+            value = typer.prompt(f"  {wanted.name}", hide_input=wanted.secret, err=True)
+        if not value:
+            _fail(f"set {variable} (the {wanted.name} of your account)")
+        values[wanted.name] = value
+    if found.one_time:
+        secret, code = found.one_time
+        if os.environ.get("APIHARVEST_TOTP_SECRET"):
+            values[secret] = os.environ["APIHARVEST_TOTP_SECRET"]
+        elif typed:
+            values[code] = lambda: str(typer.prompt("  one-time code", err=True))
+        else:
+            _fail("set APIHARVEST_TOTP_SECRET (the secret your authenticator app was given)")
+    return values
 
 
 _NAMELESS_PREFIX = re.compile(r"^(api|rest|graphql|v\d+(\.\d+)*)$", re.IGNORECASE)
@@ -535,6 +840,21 @@ def prefix_tip(paths: list[str], minimum: int = 3) -> str | None:
                 f"template them: -t '/{{owner}}/{{repo}}/**'"
             )
     return None
+
+
+def _address(url: str) -> tuple[str, str]:
+    """``shop.example.com`` as the address to open and its host."""
+    address = url if "://" in url else f"https://{url}"
+    host = urlsplit(address).hostname
+    if urlsplit(address).scheme not in ("http", "https") or not host:
+        _fail(f"{url!r} is not a web address", code=2)
+    return address, host
+
+
+def _keep_out_of_git(folder: Path) -> None:
+    """The captures folder ignores itself: it holds sessions."""
+    if not (folder / ".gitignore").exists():
+        (folder / ".gitignore").write_text("*\n", encoding="utf-8")
 
 
 def _free_path(folder: Path, host: str) -> Path:
@@ -632,6 +952,7 @@ def _note_hosts(analysis: Analysis) -> None:
 
 def _save_svg(frames: list[RenderableType], path: Path, title: str) -> None:
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
         ui.save_svg(frames, path, title)
     except OSError as exc:
         _fail(f"cannot write {path}: {exc.strerror or exc}")

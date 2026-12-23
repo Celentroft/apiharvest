@@ -23,6 +23,8 @@ _ENOUGH_REQUESTS = 20  # below this, a capture without any cookie is unremarkabl
 _TAG = re.compile(r"<(meta|input)\b([^<>]*)>", re.IGNORECASE)
 _ATTRIBUTE = re.compile(r"""([a-zA-Z_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 _MAX_PAGE_CHARS = 3_000_000
+_MAX_SENT_CHARS = 100_000  # a request body kept as it was sent
+_MAX_SHOWN_CHARS = 4000  # the start of an answer that is not data (HTML, plain text)
 _MIN_PAGE_VALUE = 8
 
 
@@ -73,6 +75,12 @@ class Exchange:
     duration: float = 0.0  # seconds
     set_cookies: tuple[tuple[str, str], ...] = ()
     page_values: tuple[tuple[str, str, str], ...] = ()  # ("meta" | "input", name, value)
+    # For the traffic view only: what was on the wire, before any parsing.
+    request_text: str | None = None
+    response_text: str | None = None  # text answers that hold no data
+    response_size: int = 0
+    set_cookie_lines: tuple[str, ...] = ()  # with their attributes
+    sequence: int | None = None  # place in an apiharvest recording, stable while it runs
 
     @property
     def origin(self) -> str:
@@ -192,6 +200,15 @@ def _parse_entry(entry: object) -> Exchange | None:
     elif events:
         response_body, response_mime = Body(events), "text/event-stream"
 
+    sent_text = _str_or_none(post.get("text"))
+    shown = None
+    if response_body is None and text and (response_mime or "").startswith("text/"):
+        shown = text[:_MAX_SHOWN_CHARS]
+    size = content.get("size")
+    if not isinstance(size, int) or size <= 0:
+        size = len(text or "")
+    sequence = raw.get("_sequence")
+
     messages = _messages(raw.get("_webSocketMessages"))
     if messages is not None or parts.scheme in ("ws", "wss"):
         protocol = "ws"
@@ -218,6 +235,11 @@ def _parse_entry(entry: object) -> Exchange | None:
         duration=_seconds(raw.get("time")),
         set_cookies=_set_cookies(response),
         page_values=page_values,
+        request_text=sent_text[:_MAX_SENT_CHARS] if sent_text else None,
+        response_text=shown,
+        response_size=size,
+        set_cookie_lines=_set_cookie_lines(response),
+        sequence=sequence if isinstance(sequence, int) else None,
     )
 
 
@@ -239,18 +261,24 @@ def _seconds(milliseconds: object) -> float:
 def _set_cookies(response: dict[str, object]) -> tuple[tuple[str, str], ...]:
     """Every cookie a response sets (there can be several ``Set-Cookie`` headers)."""
     found: dict[str, str] = {}
-    for item in map(_as_dict, _as_list(response.get("headers"))):
-        name, value = item.get("name"), item.get("value")
-        if isinstance(name, str) and isinstance(value, str) and name.lower() == "set-cookie":
-            for line in value.split("\n"):
-                cookie, separator, content = line.split(";", 1)[0].partition("=")
-                if separator:
-                    found[cookie.strip()] = content.strip()
+    for line in _set_cookie_lines(response):
+        cookie, separator, content = line.split(";", 1)[0].partition("=")
+        if separator:
+            found[cookie.strip()] = content.strip()
     for item in map(_as_dict, _as_list(response.get("cookies"))):
         name, value = item.get("name"), item.get("value")
         if isinstance(name, str) and isinstance(value, str):
             found.setdefault(name, value)
     return tuple(found.items())
+
+
+def _set_cookie_lines(response: dict[str, object]) -> tuple[str, ...]:
+    lines: list[str] = []
+    for item in map(_as_dict, _as_list(response.get("headers"))):
+        name, value = item.get("name"), item.get("value")
+        if isinstance(name, str) and isinstance(value, str) and name.lower() == "set-cookie":
+            lines.extend(line for line in value.split("\n") if line)
+    return tuple(lines)
 
 
 def _page_values(html: str) -> tuple[tuple[str, str, str], ...]:
@@ -373,7 +401,10 @@ def _headers(raw: object) -> dict[str, str]:
     for item in map(_as_dict, _as_list(raw)):
         name, value = item.get("name"), item.get("value")
         if isinstance(name, str) and isinstance(value, str):
-            headers[name.lower()] = value
+            key = name.lower()
+            if key == "cookie" and key in headers:  # HTTP/2 may send one line per cookie
+                value = f"{headers[key]}; {value}"
+            headers[key] = value
     return headers
 
 

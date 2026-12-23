@@ -11,6 +11,9 @@ Screen {
 
 #brand {
     width: 1fr;
+    height: 1;
+    text-wrap: nowrap;
+    text-overflow: ellipsis;
 }
 
 #stats {
@@ -153,6 +156,106 @@ Tree:focus > .tree--cursor {
 
 VerticalScroll {
     scrollbar-size-vertical: 1;
+}
+
+#feed {
+    height: auto;
+    max-height: 7;
+    border-top: solid $panel-lighten-2;
+}
+
+#calls-side {
+    width: 46%;
+    min-width: 40;
+    max-width: 84;
+    background: $surface;
+    border: round $panel-lighten-2;
+    border-title-color: $primary;
+    border-title-style: bold;
+    border-subtitle-color: $text-muted;
+}
+
+#traffic {
+    height: 1fr;
+    padding: 0 1;
+}
+
+#call-detail {
+    width: 1fr;
+    margin-left: 1;
+    border: round $panel-lighten-2;
+}
+
+#calls-side:focus-within,
+#call-detail:focus-within {
+    border: round $primary;
+}
+
+#call-search {
+    height: 1;
+    border: none;
+    padding: 0 1;
+    margin: 0 0 1 0;
+    background: $panel;
+}
+
+#calls {
+    height: 1fr;
+    border: none;
+    padding: 0;
+    background: $surface;
+    scrollbar-size-vertical: 1;
+}
+
+#calls:focus {
+    background: $surface;
+    background-tint: transparent;
+}
+
+#calls > .option-list--option-highlighted,
+#calls:focus > .option-list--option-highlighted {
+    background: $primary 26%;
+    color: $foreground;
+    text-style: none;
+}
+
+#calls > .option-list--option-disabled {
+    color: $text-muted;
+}
+
+#call-head {
+    height: auto;
+    padding: 0 2 1 2;
+}
+
+#call-tabs {
+    height: 1fr;
+}
+
+#call-tabs Tree {
+    overflow-x: hidden;
+}
+
+#value-screen {
+    align: center middle;
+    background: $background 60%;
+}
+
+#value-box {
+    width: 84%;
+    max-width: 130;
+    height: auto;
+    max-height: 80%;
+    padding: 1 2;
+    background: $surface;
+    border: round $primary;
+    border-title-color: $primary;
+    border-title-style: bold;
+    border-subtitle-color: $text-muted;
+}
+
+#value-text {
+    height: auto;
 }
 
 Footer {

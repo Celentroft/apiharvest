@@ -5,19 +5,25 @@
 [![Python](https://img.shields.io/pypi/pyversions/apiharvest)](https://pypi.org/project/apiharvest/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/Celentroft/apiharvest/blob/main/LICENSE)
 
-**Reverse-engineer any web API by using the site.**
-Browse it in a window apiharvest opens (or export a HAR from DevTools) and get the routes,
-typed schemas, auth, pagination and **call chains**, as a **Python client that runs and is
-checked against the live site**, an OpenAPI 3.1 spec or a readable report.
-Local and deterministic: no LLM, no account; your captures never leave your machine.
+**Reverse-engineer any web API by using the site, and keep the client working.**
+Browse it in a window apiharvest opens and **watch the routes appear as you click**. You get a
+**Python client that signs in, and signs in again by itself when the session runs out**, two-factor
+codes included, with typed schemas, pagination and **call chains**. Check it against the live
+site, see what a new version of the site breaks, hand the API to an AI agent over **MCP**, or
+take an OpenAPI 3.1 spec or a readable report.
+Local and deterministic: no LLM inside, no account; your captures never leave your machine.
 
 <!-- Demo video (motion design) goes here. -->
 
-![apiharvest explore on the bundled JSONPlaceholder capture](https://raw.githubusercontent.com/Celentroft/apiharvest/main/docs/explore.svg)
+![apiharvest record: routes appearing while the site is browsed](https://raw.githubusercontent.com/Celentroft/apiharvest/main/docs/live.svg)
 
 ```console
 $ apiharvest record shop.example.com      # browse, sign in, close the window
-$ apiharvest verify capture.har           # call the client on the live site
+$ apiharvest login shop.example.com       # sign in by hand once, keep the session
+$ apiharvest verify capture.har --sign-in # sign in, then call the client on the live site
+$ apiharvest mcp capture.har              # the API as tools for an AI agent
+$ apiharvest diff old.har new.har         # what changed, and what breaks
+$ apiharvest traffic capture.har          # every call with its data, cookies and links
 $ apiharvest explore capture.har          # full-screen browser for the whole API
 $ apiharvest inspect capture.har          # colourful overview in the terminal
 $ apiharvest show capture.har "GET /users/{user_id}"   # schemas as trees
@@ -32,6 +38,96 @@ Reversing an undocumented API usually means hours in DevTools, copying URLs by h
 guessing which fields are optional. Then you end up with a throwaway script, no docs and no types.
 
 apiharvest reads what your browser already recorded and works it out.
+
+## A client that stays alive
+
+A client written from a capture usually dies twice: when the session expires, and when the
+site changes.
+
+**The session.** When the capture shows the sign-in (record from the sign-in page), the
+client gets a `sign_in()` method, with the arguments that request takes:
+
+```python
+from client import Client
+
+with Client() as api:
+    api.sign_in(email=EMAIL, password=PASSWORD, session_file="session.json")
+    api.list_projects()  # still works tomorrow
+```
+
+When a call is refused because the session ran out (401, 419, or a redirect to the sign-in
+page), the client signs in again from a clean slate, reads a fresh CSRF token if the site
+wants one, and repeats the call. It does this once per refusal, never in a loop, and a write
+is only repeated when the site rejected it. With `session_file=`, later runs reuse the
+session instead of signing in each time.
+
+It covers a JSON login or an HTML form with a password, and the one-time code that may follow.
+Give the secret your authenticator app was given and the client computes the code itself (TOTP),
+or give a function that asks for it (a code received by SMS or email):
+
+```python
+api.sign_in(email=EMAIL, password=PASSWORD, totp_secret=SECRET)
+api.sign_in(email=EMAIL, password=PASSWORD, code=lambda: input("code: "))
+```
+
+**CAPTCHAs, security keys, "sign in with…" buttons:** do those yourself, once. `login` opens a
+separate window, waits for you to sign in and close it, and keeps only the session:
+
+```console
+$ apiharvest login shop.example.com
+  ✓ session → captures/shop.example.com.session.json
+```
+
+```python
+with Client(session_file="captures/shop.example.com.session.json") as api:
+    api.list_projects()
+```
+
+That session ends when the site says so: run `login` again then. Some sign-in providers refuse
+a browser that another program can drive. A session file is only ever used with the site it
+came from.
+
+**The site.** `diff` compares two captures and exits 1 when something breaks:
+
+```console
+$ apiharvest diff january.har today.har
+  GET    /api/invoices
+      ✗ [].total: number became string
+
+  1 breaking · 0 other changes
+```
+
+A field gone or of another type, a request that needs something new, an endpoint that no
+longer succeeds. Only names are printed, and nothing is sent. Record both captures the same
+way (both signed in, say), or what only signed-in users see reads as gone.
+
+**Your code.** Generate again over the same file and the method names stay, the ones you renamed
+by hand included. New endpoints get new names, and the ones that are gone are listed:
+
+```console
+$ apiharvest sdk today.har -o client.py
+  note 14 method names kept; 2 new; 1 gone: get_invoice
+```
+
+(Other edits to the file are overwritten. `--no-keep-names` starts afresh.)
+
+## For AI agents: MCP
+
+`apiharvest mcp` serves the captured API as tools over the
+[Model Context Protocol](https://modelcontextprotocol.io): one tool per endpoint, with its
+arguments typed and its call chains followed.
+
+```console
+claude mcp add shop -- apiharvest mcp captures/shop.example.com.har
+```
+
+- **Only reads by default.** Endpoints that write, and `GET` paths that say they change something
+  (`/logout`, `/delete`…), are offered only with `--allow-writes`.
+- Calls are signed with the capture's session, with `--session-file` (from `login`), or by
+  signing in (`--sign-in`, with `APIHARVEST_USERNAME`, `APIHARVEST_PASSWORD` and, for
+  two-factor codes, `APIHARVEST_TOTP_SECRET`).
+- The agent never sees those credentials. It does see **what the site answers**: if the agent's
+  model runs elsewhere, that data goes there.
 
 ## Record, generate, verify
 
@@ -62,6 +158,10 @@ $ apiharvest verify examples/jsonplaceholder.har
 - It drives the Chrome, Edge, Chromium or Brave you already have, in a separate window with an
   empty profile: no extension, no proxy, no certificate, and none of your own cookies.
   Close the window (or press Ctrl+C) to save `captures/<host>.har`.
+- In a terminal, the explorer fills up **full screen while you browse**: new routes are marked,
+  their schemas and code are one key away, and it stays open on the result. `f` follows new
+  routes, `s` stops, `q` stops and quits. `--no-live` keeps the terminal as it is.
+- `t` switches to the **traffic view**: every call as it happens, with the data it carries.
 - The capture has what a default DevTools export leaves out: cookies and `Authorization`
   headers, along with response bodies and WebSocket messages.
 - Passwords typed into forms are blanked. Cookies and tokens are not: **the file is your
@@ -76,6 +176,11 @@ $ apiharvest verify examples/jsonplaceholder.har
   A site can still hide a change behind an innocent `GET`: use a test account if in doubt.
 - Calls are signed with the cookies and tokens of the capture (`--no-session` to go without).
   They go only to the site and the hosts the capture sent them to.
+- Captured sessions expire. With `--sign-in`, the client signs in by itself first, with
+  `APIHARVEST_USERNAME` and `APIHARVEST_PASSWORD` (or typed when asked), and
+  `APIHARVEST_TOTP_SECRET` when the site wants a one-time code, so a scheduled run keeps
+  working. Signing in is then the only write sent. `--session-file` uses the session `login`
+  saved instead.
 - Each endpoint is `ok`, `changed` (a field is gone or has another type), `failed`, or not
   tried, with the reason. Only routes, statuses and field names are printed.
 - It exits 1 when a call fails (`--strict`: also when an answer changed), so a scheduled run
@@ -197,7 +302,11 @@ The short way is `apiharvest record <url>`. To capture from your own browser ins
 | Command | What you get |
 |---|---|
 | `apiharvest record shop.example.com` | A capture of what you do in a separate browser window |
+| `apiharvest login shop.example.com` | A session file, after you sign in by hand |
+| `apiharvest mcp capture.har` | The API as tools for an AI agent |
 | `apiharvest verify capture.har` | Which endpoints answer today, which fail, which changed shape |
+| `apiharvest diff old.har new.har` | What changed between two captures, and what breaks |
+| `apiharvest traffic capture.har` | Every call with its real data, and where each value went (see below) |
 | `apiharvest explore capture.har` | Full-screen explorer (see below) |
 | `apiharvest inspect capture.har` | Summary panel, hosts, every endpoint with statuses, return types, auth and paging notes |
 | `apiharvest show capture.har users` | Details of matching endpoints: parameters, body and responses as schema trees |
@@ -205,11 +314,46 @@ The short way is `apiharvest record <url>`. To capture from your own browser ins
 | `apiharvest spec capture.har -o openapi.yaml` | OpenAPI 3.1 (`.json` extension or `-f json` for JSON) |
 | `apiharvest report capture.har -f FORMAT` | `text`, `markdown`/`md`, `json`, or `ndjson` (one endpoint per line, for `jq`) |
 
+### The traffic view
+
+The Network tab, rebuilt for reversing an API. `apiharvest traffic capture.har` opens it, and
+`t` switches to it from the explorer or while recording. Try it on an invented shop:
+`apiharvest traffic examples/shop.har`.
+
+![apiharvest traffic: one call of the invented shop, with its data and its links](https://raw.githubusercontent.com/Celentroft/apiharvest/main/docs/traffic.svg)
+
+- **The data, readable.** What was sent and received as a tree. Long values are cut to the
+  panel, `Enter` opens one whole, and base64 or URL-encoded JSON and JWTs are decoded.
+- **Where each value comes from.** `← #4` next to a value: an earlier answer gave it.
+  `→ #9`: a later call sends it back. `g` goes there, tab `4 Trace` lists them all.
+- **What you have to work out.** Values no answer ever gave are listed apart, with how they
+  behave: the same in every call, a new one each time (a signature, a nonce), the current time.
+- **Cookies as they change.** Set, changed, removed, or written by the page's own scripts, and
+  the whole jar after each call.
+- **One group per action.** Calls are split where you paused, so a click and what it triggers
+  read together. Assets and trackers are hidden until you press `a`.
+
+| Key | Action |
+|---|---|
+| `/` | Find every call that holds a word or a value: a path, a field, an id, a token |
+| `1` to `4` | Data, headers, cookies, trace |
+| `Tab`, then `Enter` | Go into the data, open a value or a list |
+| `g` | Go to the call the pointed value comes from, or goes to |
+| `m` | Show passwords, tokens and cookies, masked by default |
+| `c` `p` | Copy the call as curl (bash) or Python, exactly as it was sent |
+| `a` | Show every request |
+| `t` | Back to the routes, on the one this call belongs to |
+
+Values are matched as they are: one the page hashed or encrypted before sending it shows as
+given by no answer.
+
 ### The explorer
 
 `apiharvest explore capture.har` opens the whole API in your terminal: endpoints grouped on
 the left; on the right, the response tree with an example body, the request, ready-to-edit
 **Python (httpx) or curl code**, the OpenAPI fragment, and what to call first.
+
+![apiharvest explore on the bundled JSONPlaceholder capture](https://raw.githubusercontent.com/Celentroft/apiharvest/main/docs/explore.svg)
 
 | Key | Action |
 |---|---|
@@ -218,6 +362,7 @@ the left; on the right, the response tree with an example body, the request, rea
 | `1` to `5` | Response, request, code, spec, flow |
 | `l` | Switch between Python and curl |
 | `c` | Copy the code, spec or route (needs a terminal with clipboard support) |
+| `t` | The traffic view, on the latest call of this route |
 | `q` | Quit |
 
 Code and examples use placeholders built from types, with secrets read from environment
@@ -291,7 +436,10 @@ HAR ─► ingest (parse, decode, filter, pick host) ─► infer (route trie, s
 ## Privacy
 
 No captured id, token, cookie or body is ever written to an output: spec, report, client or
-terminal. The capture itself does hold them, `record`'s included. Path segments and object keys
+printed text. The capture itself does hold them, `record`'s included. The one place that shows
+them is the **traffic view**, on your screen only: secrets are masked until you press `m`, by
+the name of their field, so an oddly named one can be readable. What you copy there with `c`,
+`p` or from an opened value holds the real thing. Path segments and object keys
 that hold data (ids, emails, tokens, paths, and whatever a body names as an `id` or `slug`)
 are templated, and uploaded file names and contents are dropped. Chains are compared in
 memory: only the places are kept. A value nothing marks as data can still read like a route
@@ -307,6 +455,10 @@ Some observed strings are application code or vocabulary, and do appear:
 `--no-enums` removes enum values, union tags and GraphQL documents. Read a generated file
 before you share it.
 
+The session file that `login` or a generated client's `session_file=` writes holds your live
+session (not your password). It is readable by you only on Linux and macOS: keep it out of git.
+`mcp` passes the site's answers, captured data or not, to the agent that asked.
+
 ## Responsible use
 
 Use apiharvest on traffic you captured yourself. It does not bypass authentication, rate
@@ -321,8 +473,9 @@ HAR files contain your cookies and tokens: never share or commit raw captures
 - [x] `apiharvest sdk`: typed Python client with call chains; several captures merged
 - [x] GraphQL, JSON-RPC, WebSocket, event streams; full-screen explorer and code snippets
 - [x] `apiharvest record` and `apiharvest verify`: capture in one command, check the client live
-- [ ] `apiharvest diff`: compare two captures of a site, fail CI on breaking changes
-- [ ] MCP server: give an AI agent the endpoints, with a confirmation before writes
+- [x] Clients that sign in again by themselves; `apiharvest diff` between two captures
+- [x] Live view while recording; `apiharvest login`; one-time codes; MCP server
+- [x] `apiharvest traffic`: real data, cookie changes and the origin of every value
 - [ ] Generated tests from captured responses
 - [ ] Native mitmproxy flow files
 

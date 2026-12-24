@@ -58,7 +58,7 @@ path = "src/apiharvest/__init__.py"
 # carry along whatever else lies there.
 [tool.hatch.build.targets.sdist]
 only-include = [
-    "src", "tests", "examples", "docs", "scripts",
+    "src", "tests", "examples", "scripts",
     "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "LICENSE", "uv.lock",
 ]
 

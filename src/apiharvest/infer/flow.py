@@ -23,7 +23,7 @@ _MAX_LEAVES = 4000  # values scanned per body
 _MAX_VALUE = 4096
 _MAX_SOURCES = 8  # places remembered per value
 # Headers the browser sets by itself: they never carry something read from a response.
-_BROWSER_HEADERS = frozenset({
+BROWSER_HEADERS = frozenset({
     "accept", "accept-encoding", "accept-language", "cache-control", "connection",
     "content-length", "content-type", "cookie", "dnt", "host", "origin", "pragma", "priority",
     "range", "referer", "te", "upgrade-insecure-requests", "user-agent",
@@ -135,11 +135,11 @@ def _timeline(calls: Sequence[Call]) -> Iterator[tuple[tuple[int, float], bool, 
 def _send(ledger: _Ledger, call: Call) -> None:
     exchange = call.exchange
     for location, name, value in _inputs(exchange, call.params, ledger.ids):
-        strength = _strength(value)
-        if strength is None:
+        found = strength(value)
+        if found is None:
             continue
         sources = ledger.produced.get(value)
-        if sources is None and strength == "strong":
+        if sources is None and found == "strong":
             ledger.asked.add(value)  # the client knew it already: not read from a response
         if call.key is None:
             continue
@@ -147,11 +147,11 @@ def _send(ledger: _Ledger, call: Call) -> None:
         ledger.totals[target] += 1
         if not sources:
             continue
-        best = _choose(sources, call.key, location, name, strength)
+        best = _choose(sources, call.key, location, name, found)
         if best is None:
             continue
         ledger.links.setdefault(target, Counter())[best] += 1
-        if strength == "weak":
+        if found == "weak":
             ledger.weak.add(target)
 
 
@@ -165,15 +165,15 @@ def _choose(
     """
     candidates = [s for s in sources if s.operation != consumer]
     if strength == "weak":
-        if not (location == "path" or _is_reference(name)):
+        if not (location == "path" or is_reference(name)):
             return None
-        candidates = [s for s in candidates if _related(name, consumer, s)]
+        candidates = [s for s in candidates if related(name, consumer, s)]
     if not candidates:
         return None
     return min(
         candidates,
         key=lambda s: (
-            not _related(name, consumer, s),
+            not related(name, consumer, s),
             s.label.count("{"),
             not (ITEM in s.path and s.path[-1] in _ID_FIELDS),
             _source_order(s),
@@ -188,7 +188,7 @@ def _receive(ledger: _Ledger, call: Call) -> None:
     origin = "" if call.key else call.label or _describe(exchange, ledger.ids)
 
     def give(kind: str, path: tuple[str, ...], value: str) -> None:
-        if value in own or value in ledger.asked or _strength(value) is None:
+        if value in own or value in ledger.asked or strength(value) is None:
             return
         sources = ledger.produced.setdefault(value, [])
         source = Source(kind, call.key, origin, path)
@@ -198,7 +198,7 @@ def _receive(ledger: _Ledger, call: Call) -> None:
     if exchange.status >= 400:
         return
     if exchange.response_body is not None:
-        for path, value in _leaves(exchange.response_body.value, ledger.ids):
+        for path, value in leaves(exchange.response_body.value, ledger.ids):
             give("json", path, value)
     for name, value in exchange.response_headers.items():
         if name.startswith("x-") or name in ("authorization", "etag"):
@@ -221,14 +221,14 @@ def _inputs(
             word, _, credential = value.partition(" ")
             if word.lower() == "bearer":
                 yield "bearer", "Authorization", credential.strip()
-        elif not (name in _BROWSER_HEADERS or name.startswith(("sec-", "if-", ":"))):
+        elif not (name in BROWSER_HEADERS or name.startswith(("sec-", "if-", ":"))):
             yield "header", name, value
     if exchange.request_body is not None:
-        for path, value in _leaves(exchange.request_body.value, ids):
+        for path, value in leaves(exchange.request_body.value, ids):
             yield "body", ".".join(path), value
 
 
-def _leaves(value: object, ids: frozenset[str]) -> Iterator[tuple[tuple[str, ...], str]]:
+def leaves(value: object, ids: frozenset[str]) -> Iterator[tuple[tuple[str, ...], str]]:
     """``(path, value)`` for every string and integer of a JSON document."""
     stack: list[tuple[tuple[str, ...], object]] = [((), value)]
     count = 0
@@ -248,7 +248,7 @@ def _leaves(value: object, ids: frozenset[str]) -> Iterator[tuple[tuple[str, ...
             yield path, str(node)
 
 
-def _strength(value: str) -> str | None:
+def strength(value: str) -> str | None:
     """``strong``: cannot match by chance. ``weak``: needs matching names too."""
     if not 1 <= len(value) <= _MAX_VALUE or any(c.isspace() for c in value):
         return None
@@ -264,11 +264,11 @@ def _strength(value: str) -> str | None:
     return "weak" if len(value) >= 2 else None
 
 
-def _is_reference(name: str) -> bool:
+def is_reference(name: str) -> bool:
     return snake(name.rsplit(".", 1)[-1]).endswith(_REFERENCE_SUFFIXES)
 
 
-def _related(name: str, consumer: str, source: Source) -> bool:
+def related(name: str, consumer: str, source: Source) -> bool:
     """Do the names agree? ``user_id`` goes with ``userId``, or the ``id`` of a user."""
     wanted = snake(name.rsplit(".", 1)[-1])
     path = [p for p in source.path if p not in (ITEM, ANY)]

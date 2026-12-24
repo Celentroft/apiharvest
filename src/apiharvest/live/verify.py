@@ -10,6 +10,7 @@ import re
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, cast
 
 import httpx
@@ -121,25 +122,31 @@ def plan(report: Json) -> tuple[str, list[Read], list[Check]]:
     return source, wanted, skipped
 
 
+class SessionError(Exception):
+    """The session file is not one the client can use for this site."""
+
+
+class SignInError(Exception):
+    """The fresh sign-in ``verify`` was asked to do did not work."""
+
+
 def verify(
     report: Json,
     session: Session,
     *,
+    credentials: dict[str, object] | None = None,
+    session_file: Path | None = None,
     delay: float = 0.5,
     limit: int = 50,
     progress: Callable[[Check], None] = lambda _: None,
 ) -> list[Check]:
-    """Run the reads of the generated client with ``session``."""
+    """Run the reads of the generated client with ``session``.
+
+    With ``credentials``, the client first signs in by itself: the one write that is sent.
+    """
     source, wanted, checks = plan(report)
-    namespace: dict[str, Any] = {"__name__": "apiharvest_client"}
-    exec(compile(source, "client.py", "exec"), namespace)  # our generator's own output
-    client = namespace["Client"](
-        cookies=session.cookies or None,
-        token=session.token,
-        headers=session.headers or None,
-        timeout=20.0,
-    )
-    client.api_keys.update(session.api_keys)
+    client = connect(source, session, credentials=credentials, session_file=session_file)
+    client._sign_in = None  # from here on, nothing may write
     statuses: list[int] = []
 
     def seen(response: httpx.Response) -> None:
@@ -167,6 +174,49 @@ def verify(
             checks.append(check)
             progress(check)
     return checks
+
+
+def connect(
+    source: str,
+    session: Session,
+    *,
+    credentials: dict[str, object] | None = None,
+    session_file: Path | None = None,
+) -> Any:
+    """A ``Client`` of the generated ``source``, with that session or signed in afresh."""
+    namespace: dict[str, Any] = {"__name__": "apiharvest_client"}
+    exec(compile(source, "client.py", "exec"), namespace)  # our generator's own output
+    try:
+        client = namespace["Client"](
+            cookies=session.cookies or None,
+            token=session.token,
+            headers=session.headers or None,
+            session_file=str(session_file) if session_file else None,
+            timeout=20.0,
+        )
+    except namespace["SignedOut"] as exc:
+        raise SessionError(str(exc)) from None
+    client.api_keys.update(session.api_keys)
+    if credentials is not None:
+        _sign_in(client, credentials)
+    return client
+
+
+def acts(operation: str) -> bool:
+    """A ``GET`` whose path says it changes something: ``/logout``, ``/items/delete``."""
+    return _ACTS.search(operation.partition(" ")[2]) is not None
+
+
+def _sign_in(client: Any, credentials: dict[str, object]) -> None:
+    try:
+        client.sign_in(**credentials)
+    except httpx.HTTPStatusError as exc:
+        response = exc.response
+        raise SignInError(f"{response.status_code} {response.reason_phrase}") from None
+    except httpx.HTTPError as exc:
+        raise SignInError(type(exc).__name__) from None
+    except (RuntimeError, LookupError) as exc:
+        raise SignInError(str(exc)) from None
 
 
 class _Write(Exception):
@@ -200,7 +250,9 @@ def _try(
         code = exc.response.status_code
         hint = " (session expired? record again)" if code in (401, 403, 419) else ""
         return result(FAILED, f"{code} {exc.response.reason_phrase}{hint}")
-    except LookupError:
+    except LookupError as exc:
+        if isinstance(exc, RuntimeError):  # the client's SignedOut
+            return result(FAILED, "answered a page, not JSON (signed out?)")
         return result(SKIPPED, "nothing to read its argument from right now")
     except httpx.HTTPError as exc:
         return result(FAILED, type(exc).__name__)

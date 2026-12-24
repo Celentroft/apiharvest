@@ -152,6 +152,27 @@ def site() -> Iterator[tuple[Site, str]]:
         server.server_close()
 
 
+def test_the_port_file_may_still_be_held_by_the_browser(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    answers: list[str | OSError] = [FileNotFoundError(), PermissionError(), "92", "92\n/devtools/x"]
+
+    def read(*_: object, **__: object) -> str:
+        answer = answers.pop(0)
+        if isinstance(answer, OSError):
+            raise answer
+        return answer
+
+    class Running:
+        def poll(self) -> None:
+            return None
+
+    monkeypatch.setattr(Path, "read_text", read)
+    endpoint = record_module._endpoint(cast(Any, Running()), str(tmp_path))
+    assert endpoint == "ws://127.0.0.1:92/devtools/x"
+    assert answers == []
+
+
 @pytest.mark.parametrize("ending", ["stop", "ctrl-c"])
 def test_a_real_browser_session_is_recorded(
     ending: str, site: tuple[Site, str], tmp_path: Path

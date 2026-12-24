@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from pathlib import Path
+
+import pytest
+
+from tests.fake_site import Site, serve_site
 
 _UNSET = object()
 
@@ -65,3 +70,8 @@ def har(*entries: dict[str, object]) -> dict[str, object]:
 def write_har(path: Path, *entries: dict[str, object]) -> Path:
     path.write_text(json.dumps(har(*entries)), encoding="utf-8")
     return path
+
+
+@pytest.fixture
+def site() -> Iterator[Site]:
+    yield from serve_site()

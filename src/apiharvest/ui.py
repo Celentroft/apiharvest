@@ -16,7 +16,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Callable, Generator, Iterable, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +33,7 @@ from rich.text import Text
 from rich.tree import Tree
 
 from apiharvest import __version__
+from apiharvest.diff import NOT_SEEN
 from apiharvest.emit.chains import chains
 from apiharvest.emit.report import returns_label
 from apiharvest.emit.typesig import ref_name, short_type
@@ -72,6 +73,7 @@ BADGES = {
     "union": (INFO, "#13233a"),
     "optional": (ACCENT, "#2e1f12"),
 }
+_SHORT_METHODS = {"DELETE": "DEL", "OPTIONS": "OPT"}
 _PARAM = re.compile(r"(\{[^}]+\})")
 _MAX_TREE_DEPTH = 6
 _MAX_QUIET_HOSTS = 3  # hosts without API calls listed before "+ N more"
@@ -257,6 +259,31 @@ def method_badge(method: str) -> Text:
     return Text(f" {method:^6} ", style=f"bold {INK} on {color}")
 
 
+def badge(method: str) -> Text:
+    """The method as a colored label, all of one width."""
+    color = METHOD_COLORS.get(method, MUTED)
+    return Text(f"{_SHORT_METHODS.get(method, method):^7}", style=f"bold {INK} on {color}")
+
+
+def fit_path(path: str, width: int) -> str:
+    """Shorten a path in the middle: the first and last segments say the most."""
+    if len(path) <= width:
+        return path
+    segments = path.split("/")[1:]
+    if len(segments) > 2:
+        head, tail = segments[0], segments[-1]
+        for segment in reversed(segments[1:-1]):
+            longer = f"{segment}/{tail}"
+            if len(head) + len(longer) + 4 > width:
+                break
+            tail = longer
+        short = f"/{head}/…/{tail}"
+        if len(short) <= width:
+            return short
+    keep = max(width - 1, 2)
+    return f"{path[: keep // 2]}…{path[len(path) - (keep - keep // 2) :]}"
+
+
 def path_text(template: str) -> Text:
     text = Text()
     for part in _PARAM.split(template):
@@ -331,6 +358,30 @@ def check_summary(counts: Mapping[str, int]) -> Text:
             text.append(f" {g().sep} ", style=FAINT)
         count = counts.get(key, 0)
         text.append(f"{count} {label}", style=f"bold {style}" if count else FAINT)
+    return text
+
+
+def change_list(changes: Sequence[tuple[str, bool, str]]) -> Text:
+    """``diff``: one block per endpoint; what breaks is marked and coloured."""
+    text = Text()
+    current = ""
+    # A capture only shows what was browsed: endpoints it misses get one line in all.
+    unseen = [operation for operation, _, what in changes if what == NOT_SEEN]
+    for operation, breaking, what in changes:
+        if what == NOT_SEEN:
+            continue
+        if operation != current:
+            current = operation
+            text.append("\n  ")
+            text.append_text(route_text(operation))
+        mark, style = (g().fail, BAD) if breaking else ("~", MUTED)
+        text.append(f"\n      {mark} {what}", style=style)
+    if unseen:
+        text.append(f"\n\n  {len(unseen)} endpoints not seen in the new capture", style=MUTED)
+    broken = sum(breaking for _, breaking, _ in changes)
+    text.append("\n\n  ")
+    text.append(f"{broken} breaking", style=f"bold {BAD}" if broken else f"bold {GOOD}")
+    text.append(f" {g().sep} {len(changes) - broken - len(unseen)} other changes", style=FAINT)
     return text
 
 

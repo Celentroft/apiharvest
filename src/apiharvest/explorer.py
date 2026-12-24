@@ -25,6 +25,8 @@ from apiharvest import __version__, ui
 from apiharvest.emit.chains import chains, key_of, sequence
 from apiharvest.emit.report import returns_label
 from apiharvest.emit.snippets import example, snippet
+from apiharvest.infer.calls import Call
+from apiharvest.traffic import TrafficView, route_of
 
 type Json = dict[str, object]
 
@@ -50,8 +52,8 @@ _STEP_FRAMES = 5  # between two step lines
 _HOLD_FRAMES = 16
 _EXAMPLE_LINES = 60
 _OWN_GROUP = frozenset({"graphql", "jsonrpc", "websocket"})  # worth a header even alone
-_SHORT_METHODS = {"DELETE": "DEL", "OPTIONS": "OPT"}
 _CODE_BACKGROUND = "#0c1014"
+_ROUTE_ACTIONS = frozenset({"search", "leave_search", "move", "tab", "language", "copy"})
 
 
 def filter_endpoints(endpoints: list[Json], query: str) -> list[int]:
@@ -83,30 +85,6 @@ def grouped(endpoints: list[Json], indexes: list[int]) -> list[tuple[str, list[i
     if rest:
         named.append(("other" if named else "routes", rest))
     return named
-
-
-def fit_path(path: str, width: int) -> str:
-    """Shorten a path in the middle: the first and last segments say the most."""
-    if len(path) <= width:
-        return path
-    segments = path.split("/")[1:]
-    if len(segments) > 2:
-        head, tail = segments[0], segments[-1]
-        for segment in reversed(segments[1:-1]):
-            longer = f"{segment}/{tail}"
-            if len(head) + len(longer) + 4 > width:
-                break
-            tail = longer
-        short = f"/{head}/…/{tail}"
-        if len(short) <= width:
-            return short
-    keep = max(width - 1, 2)
-    return f"{path[: keep // 2]}…{path[len(path) - (keep - keep // 2) :]}"
-
-
-def badge(method: str) -> Text:
-    color = ui.METHOD_COLORS.get(method, ui.MUTED)
-    return Text(f"{_SHORT_METHODS.get(method, method):^7}", style=f"bold {ui.INK} on {color}")
 
 
 class Splash(ModalScreen[None]):
@@ -179,6 +157,10 @@ class Stats(Static):
     def on_mount(self) -> None:
         self._draw()
 
+    def set(self, values: list[tuple[str, int]]) -> None:
+        self._values = values
+        self._draw()
+
     def start(self) -> None:
         if self._progress < 1:
             self._timer = self.set_interval(_FRAME_SECONDS, self._tick)
@@ -215,40 +197,57 @@ class Explorer(App[None]):
         Binding("5", "tab('flow')", "flow"),
         Binding("l", "language", "python/curl"),
         Binding("c", "copy", "copy"),
+        Binding("t", "traffic", "traffic"),
+        Binding("t", "routes", "routes"),
         Binding("q", "quit", "quit"),
     ]
 
-    def __init__(self, report: Json, document: Json, *, animate: bool = True) -> None:
+    def __init__(
+        self,
+        report: Json,
+        document: Json,
+        *,
+        calls: list[Call] | None = None,
+        traffic: bool = False,
+        animate: bool = True,
+    ) -> None:
         super().__init__()
+        self._animate = animate
+        self._calls = calls
+        self._in_traffic = traffic  # which of the two views is on screen
+        self._current: int | None = None
+        self._language = "python"
+        self._shown = 0  # endpoints revealed so far by the opening animation
+        self._load(report, document)
+
+    def _load(self, report: Json, document: Json) -> None:
         self._report = report
         self._document = document
-        self._animate = animate
         self._endpoints = cast(list[Json], report["endpoints"])
         self._schemas = {
             name: cast(Json, entry["schema"])
             for name, entry in cast(dict[str, Json], report["schemas"]).items()
         }
         self._auth = {str(s["id"]): str(s["label"]) for s in cast(list[Json], report["auth"])}
-        self._current: int | None = None
-        self._language = "python"
-        self._shown = 0  # endpoints revealed so far by the opening animation
         self._visible: list[int] = list(range(len(self._endpoints)))
 
     # -- layout ------------------------------------------------------------------------
 
-    def compose(self) -> ComposeResult:
+    def _counters(self) -> list[tuple[str, int]]:
         summary = cast(Json, self._report["summary"])
+        return [
+            ("requests", cast(int, summary["requests"])),
+            ("API calls", cast(int, summary["apiCalls"])),
+            ("endpoints", cast(int, summary["endpoints"])),
+            ("schemas", len(self._schemas)),
+        ]
+
+    def compose(self) -> ComposeResult:
         with Horizontal(id="bar"):
             yield Static(self._brand(), id="brand")
-            yield Stats(
-                [
-                    ("requests", cast(int, summary["requests"])),
-                    ("API calls", cast(int, summary["apiCalls"])),
-                    ("endpoints", cast(int, summary["endpoints"])),
-                    ("schemas", len(self._schemas)),
-                ],
-                animate=self._animate,
-            )
+            yield Stats(self._counters(), animate=self._animate)
+        if self._calls is not None:
+            yield TrafficView()
         with Horizontal(id="main"):
             with Vertical(id="side"):
                 yield Input(placeholder="/ to search", id="search")
@@ -286,6 +285,13 @@ class Explorer(App[None]):
         else:
             self._fill(self._visible)
             self._warn()
+        if self._calls is not None:
+            self.query_one(TrafficView).update_calls(self._calls)
+            self._swap(traffic=self._in_traffic)
+        self._opened()
+
+    def _opened(self) -> None:
+        """For explorers that keep going after the first draw."""
 
     def _warn(self) -> None:
         if cast(Json, self._report["summary"]).get("withoutCredentials"):
@@ -352,9 +358,9 @@ class Explorer(App[None]):
 
     def _row(self, endpoint: Json) -> Text:
         row = Text(no_wrap=True, overflow="ellipsis")
-        row.append_text(badge(str(endpoint["method"])))
+        row.append_text(ui.badge(str(endpoint["method"])))
         row.append(" ")
-        row.append_text(ui.path_text(fit_path(str(endpoint["path"]), self._path_width())))
+        row.append_text(ui.path_text(ui.fit_path(str(endpoint["path"]), self._path_width())))
         if endpoint["security"]:
             row.append(f" {ui.g().kept}", style=ui.WARN)  # needs authentication
         if endpoint["needs"]:
@@ -395,7 +401,7 @@ class Explorer(App[None]):
 
     def _head(self, endpoint: Json) -> RenderableType:
         first = Text()
-        first.append_text(badge(str(endpoint["method"])))
+        first.append_text(ui.badge(str(endpoint["method"])))
         first.append(" ")
         first.append_text(ui.path_text(str(endpoint["path"])))
         calls = cast(int, endpoint["calls"])
@@ -475,7 +481,12 @@ class Explorer(App[None]):
                     _highlight("\n".join(lines), "json"),
                     title=Text(f" example {response['status']} ", style=f"bold {ui.ACCENT}"),
                     title_align="left",
-                    subtitle=Text(" placeholders, not captured data ", style=ui.FAINT),
+                    subtitle=Text(
+                        " placeholders, t shows the real data "
+                        if self._calls is not None
+                        else " placeholders, not captured data ",
+                        style=ui.FAINT,
+                    ),
                     subtitle_align="right",
                     box=ui.g().box,
                     border_style=ui.BORDER,
@@ -582,6 +593,42 @@ class Explorer(App[None]):
                     text.append("\n")
         self.query_one("#flow-view", Static).update(text)
 
+    # -- routes and traffic --------------------------------------------------------------
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action in ("traffic", "routes"):
+            return self._calls is not None and self._in_traffic == (action == "routes")
+        # The traffic view has its own meaning for these keys.
+        return not (self._in_traffic and action in _ROUTE_ACTIONS)
+
+    def _swap(self, *, traffic: bool) -> None:
+        self._in_traffic = traffic
+        self.query_one("#main").display = not traffic
+        self.query_one(TrafficView).display = traffic
+        self.query_one("#calls" if traffic else "#endpoints", OptionList).focus()
+        self.refresh_bindings()
+
+    def action_traffic(self) -> None:
+        """From a route to its latest call."""
+        view = self.query_one(TrafficView)
+        self._swap(traffic=True)
+        for call in reversed(self._calls or []):
+            if self._current is not None and self._current == route_of(
+                self._endpoints, call.exchange
+            ):
+                view.select(call.number)
+                return
+
+    def action_routes(self) -> None:
+        """From a call to its route."""
+        number = self.query_one(TrafficView).current
+        call = next((c for c in self._calls or [] if c.number == number), None)
+        route = route_of(self._endpoints, call.exchange) if call is not None else None
+        self._swap(traffic=False)
+        if route is not None and route in self._visible:
+            options = self.query_one("#endpoints", OptionList)
+            options.highlighted = options.get_option_index(str(route))
+
     # -- actions -----------------------------------------------------------------------
 
     def action_search(self) -> None:
@@ -650,5 +697,12 @@ def _highlight(code: str, lexer: str) -> Syntax:
     )
 
 
-def explore(report: Json, document: Json, *, animate: bool = True) -> None:
-    Explorer(report, document, animate=animate).run()
+def explore(
+    report: Json,
+    document: Json,
+    *,
+    calls: list[Call] | None = None,
+    traffic: bool = False,
+    animate: bool = True,
+) -> None:
+    Explorer(report, document, calls=calls, traffic=traffic, animate=animate).run()

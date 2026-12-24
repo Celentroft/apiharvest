@@ -54,6 +54,14 @@ build-backend = "hatchling.build"
 [tool.hatch.version]
 path = "src/apiharvest/__init__.py"
 
+# Only what is listed goes in the source archive: a build from a working folder must not
+# carry along whatever else lies there.
+[tool.hatch.build.targets.sdist]
+only-include = [
+    "src", "tests", "examples", "scripts",
+    "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "LICENSE", "uv.lock",
+]
+
 [tool.ruff]
 line-length = 100
 target-version = "py312"

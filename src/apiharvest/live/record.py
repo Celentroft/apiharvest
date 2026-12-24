@@ -37,6 +37,8 @@ _SKIPPED_BODIES = frozenset({"image", "media", "font", "stylesheet", "script", "
 _BUFFER = 100 * 1024 * 1024  # bodies the browser keeps until we ask for them
 _START_TIMEOUT = 30.0
 _FLUSH_TIMEOUT = 5.0
+_WATCH_EVERY = 0.7  # seconds between two looks at a recording in progress
+_COOKIES_EVERY = 1.0
 _MULTIPART_PASSWORD = re.compile(
     r'(name="[^"]*(?:passw|passcode|passphrase|pwd)[^"]*"[^\n]*\r\n(?:[^\r\n]+\r\n)*\r\n)(.*?)(?=\r\n--)',
     re.IGNORECASE | re.DOTALL,
@@ -193,8 +195,8 @@ class Traffic:
                 if index < len(request.received):
                     hop.received_headers = request.received[index]
         return [
-            _har_entry(hop)
-            for hop in self.hops
+            {**_har_entry(hop), "_sequence": sequence}
+            for sequence, hop in enumerate(self.hops)
             if hop.response is not None
             and str(hop.request.get("url", "")).startswith(("http:", "https:", "ws:", "wss:"))
         ]
@@ -257,7 +259,7 @@ def _har_entry(hop: _Hop) -> Json:
         },
     }
     if hop.kind == "websocket":
-        entry["_webSocketMessages"] = hop.messages
+        entry["_webSocketMessages"] = list(hop.messages)  # the socket may still be talking
     return entry
 
 
@@ -317,6 +319,7 @@ class _Session:
         self.pages: set[str] = set()
         self.waiting: dict[int, Callable[[Json], None]] = {}
         self.sent = 0
+        self.changes = 0  # grows with every network event and body
 
     def send(
         self,
@@ -405,6 +408,7 @@ class _Session:
         elif method == "Target.detachedFromTarget":
             self.pages.discard(str(params.get("sessionId")))
         elif method.startswith("Network."):
+            self.changes += 1
             hop = self.traffic.event(session, method, params)
             if method == "Network.requestWillBeSent":
                 self._read_post(session, params)
@@ -426,6 +430,7 @@ class _Session:
 
     def _read_body(self, session: str, request_id: str, hop: _Hop) -> None:
         def keep(result: Json) -> None:
+            self.changes += 1
             hop.body = str(result.get("body", ""))
             hop.base64 = bool(result.get("base64Encoded"))
             if hop.base64 and "json" in str((hop.response or {}).get("mimeType", "")):
@@ -434,14 +439,36 @@ class _Session:
 
         self.send("Network.getResponseBody", {"requestId": request_id}, session, keep)
 
-    def run(self, stop: Callable[[], bool], progress: Callable[[int], None]) -> None:
+    def _ask_cookies(self, keep: Callable[[list[Json]], None]) -> None:
+        def answer(result: Json) -> None:
+            found = cast(list[Json], result.get("cookies", []))
+            if found:  # a closing browser may answer with nothing
+                keep(found)
+
+        self.send("Storage.getCookies", then=answer)
+
+    def run(
+        self,
+        stop: Callable[[], bool],
+        progress: Callable[[int], None],
+        watch: Callable[[list[Json]], None] | None = None,
+        cookies: Callable[[list[Json]], None] | None = None,
+    ) -> None:
         """Listen until the last tab is closed, ``stop()`` says so or Ctrl+C."""
         deadline = time.monotonic() + _START_TIMEOUT
         closed_at: float | None = None
+        seen, watched, asked = 0, 0.0, 0.0
         try:
             while not stop():
                 self.pump(0.2)
                 progress(len(self.traffic.hops))
+                now = time.monotonic()
+                if watch and self.changes != seen and now - watched >= _WATCH_EVERY:
+                    seen, watched = self.changes, now
+                    watch(self.traffic.entries())
+                if cookies and self.pages and now - asked >= _COOKIES_EVERY:
+                    asked = now
+                    self._ask_cookies(cookies)
                 if self.pages:
                     closed_at = None
                 elif self.navigated:
@@ -452,6 +479,8 @@ class _Session:
                     raise RecordError("the browser opened no page")
         except KeyboardInterrupt:
             pass
+        if cookies:
+            self._ask_cookies(cookies)
         deadline = time.monotonic() + _FLUSH_TIMEOUT
         while self.waiting and time.monotonic() < deadline:  # bodies still on their way
             self.pump(0.1)
@@ -487,10 +516,12 @@ def _endpoint(process: subprocess.Popen[bytes], profile: str) -> str:
     path = Path(profile) / "DevToolsActivePort"
     deadline = time.monotonic() + _START_TIMEOUT
     while time.monotonic() < deadline:
-        if path.is_file():
+        try:
             lines = path.read_text(encoding="utf-8").split()
-            if len(lines) == 2:
-                return f"ws://127.0.0.1:{lines[0]}{lines[1]}"
+        except OSError:  # not there yet, or on Windows still held by the browser writing it
+            lines = []
+        if len(lines) == 2:
+            return f"ws://127.0.0.1:{lines[0]}{lines[1]}"
         if process.poll() is not None:
             break
         time.sleep(0.05)
@@ -504,9 +535,15 @@ def record(
     headless: bool = False,
     stop: Callable[[], bool] = lambda: False,
     progress: Callable[[int], None] = lambda _: None,
+    watch: Callable[[list[Json]], None] | None = None,
+    cookies: Callable[[list[Json]], None] | None = None,
     extra_args: Sequence[str] = (),
 ) -> list[Json]:
-    """Open ``url``, listen until the window is closed, return the HAR entries."""
+    """Open ``url``, listen until the window is closed, return the HAR entries.
+
+    ``watch`` gets the entries so far while the recording runs, ``cookies`` the browser's
+    cookie jar as it changes (cookies no request carried yet included).
+    """
     executable = find_browser(browser)
     traffic = Traffic()
     with tempfile.TemporaryDirectory(prefix="apiharvest-", ignore_cleanup_errors=True) as profile:
@@ -518,7 +555,7 @@ def record(
                 session = _Session(socket, traffic, url)
                 try:
                     session.start()
-                    session.run(stop, progress)
+                    session.run(stop, progress, watch, cookies)
                     session.send("Browser.close")
                 except ConnectionClosed:  # the browser was quit: keep what we have
                     pass

@@ -4,6 +4,47 @@ All notable changes are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+A client that stays alive, and a recording you can watch.
+
+### Added
+
+- **Live view while recording.** In a terminal, `record` now opens the explorer full screen and
+  fills it as you browse: new routes are marked, schemas and code are there at once.
+  `--no-live` keeps the previous behaviour.
+- **`apiharvest traffic`**, or `t` in the explorer and while recording: every call with the data
+  it sent and received, the cookies it changed, the answer each of its values comes from and
+  the later calls that reuse its own. Values no answer gave are listed with how they behave.
+  Search by any value, copy a call as curl or Python. Secrets are masked until `m` is pressed.
+- `examples/shop.har`, an invented shopping session to try it on.
+- **`apiharvest login URL`**: sign in by hand once (two-factor codes, CAPTCHAs) and keep the
+  session. Generated clients take `session_file=`, and `verify` takes `--session-file`.
+- **One-time codes.** When a sign-in asks for one, `sign_in()` takes `totp_secret=` and computes
+  it (RFC 6238), or `code=` to ask for it. `APIHARVEST_TOTP_SECRET` does the same for
+  `--sign-in`.
+- **`apiharvest mcp`**: the captured API as tools for an AI agent (Model Context Protocol).
+  Only reads, unless `--allow-writes`.
+- **Method names are kept** when `sdk` writes over an earlier client, renames made by hand
+  included, and it says which are new or gone. `--no-keep-names` turns this off.
+- **Sign-in that renews itself.** When the capture shows a sign-in (JSON or HTML form), the
+  generated client has `sign_in()`: an expired session (401, 419 or a redirect to the sign-in
+  page) is signed in again and the call repeated, once. `session_file=` keeps the session
+  between runs.
+- **`apiharvest diff OLD NEW`**: what changed between two captures, breaking changes first.
+  Exits 1 when there is one. `-o changes.json` saves them.
+- **`apiharvest verify --sign-in`**: signs in with `APIHARVEST_USERNAME` and
+  `APIHARVEST_PASSWORD` instead of replaying the captured session.
+- Generated clients raise `SignedOut` when the site answers with its sign-in page.
+
+### Fixed
+
+- `--svg` creates the folder it writes to.
+- `record` no longer stops with `PermissionError` on Windows when it looks for the browser's
+  port at the moment the browser writes it.
+- Messages sent to a log or a pipe stay on one line: paths and commands are no longer cut at
+  80 columns.
+
 ## [0.3.0] - 2026-12-22
 
 Capture in one command, and check that the client works.

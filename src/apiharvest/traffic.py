@@ -547,7 +547,9 @@ class TrafficView(Horizontal):
         level = 1
         while node.parent is not None:
             node, level = node.parent, level + 1
-        width = node.tree.scrollable_content_region.width or 80
+        # A tab opened for the first time has no size yet: the others tell what it will be.
+        trees = [node.tree, *(self._tree(name) for name in ("data", "headers", "cookies", "trace"))]
+        width = next((w for t in trees if (w := t.scrollable_content_region.width)), 80)
         return min(max(width - 3 * level - before, 16), _MAX_TEXT)
 
     def _add(self, node: TreeNode[_Node], label: Text, data: _Node | None = None) -> None:

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from rich.text import Text
 from textual.widgets import Input, OptionList, Tree
 
 from apiharvest.cli import app as cli
@@ -159,6 +160,24 @@ def test_links_lead_to_the_other_call() -> None:
         assert view.current == LOGIN
 
     _drive(steps)
+
+
+def test_lines_fit_a_tab_opened_for_the_first_time() -> None:
+    async def run() -> None:
+        app = _explorer()
+        async with app.run_test(size=(110, 40)) as pilot:
+            await pilot.pause(0.2)
+            view = app.query_one(TrafficView)
+            view.select(ORDERS)
+            await pilot.press("4")
+            await pilot.pause(0.2)
+            tree = view.query_one("#trace-tree", Tree)
+            leaves = [n for section in tree.root.children for n in section.children]
+            room = tree.scrollable_content_region.width - 3 * 2  # two levels of guides
+            assert all(Text.from_markup(str(n.label)).cell_len <= room for n in leaves)
+            assert any(str(n.label).endswith("…") for n in leaves)
+
+    asyncio.run(run())
 
 
 def test_a_long_value_opens_in_full() -> None:
